@@ -1,0 +1,7 @@
+# SwiftPM / Xcode build output
+.build/
+.swiftpm/
+/Packages/
+DerivedData/
+*.xcodeproj
+xcuserdata/
