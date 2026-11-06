@@ -426,8 +426,8 @@ public struct WebhookEvent: Codable, Hashable, Sendable {
     }
 
     /// Decoding never fails on valid JSON: a missing or non-string `type` / `timestamp` gives `""`, and a body that is
-    /// not an object gives an event with an empty type whose `data` is `.other(<the whole body>)`. (A verified delivery
-    /// is therefore only refused as `invalidBody` when it is not JSON at all, like in the other SDKs.)
+    /// not an object gives an event with an empty type whose `data` is `.other(<the whole body>)`. (`verifyWebhook`
+    /// refuses a body that is not a JSON object as `invalidBody`, like the other SDKs; any object is an event.)
     public init(from decoder: any Decoder) throws {
         guard let c = try? decoder.container(keyedBy: CodingKeys.self) else {
             type = WebhookEventType(rawValue: "")

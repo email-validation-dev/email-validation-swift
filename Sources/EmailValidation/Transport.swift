@@ -9,15 +9,31 @@ public struct HTTPRequest: Sendable, CustomStringConvertible, CustomDebugStringC
     public let headers: [String: String]
     /// Nil when the request has no body.
     public let body: Data?
-    /// Per-attempt timeout in seconds (connect and full answer).
+    /// Per-attempt timeout in seconds. As an idle timeout it always applies: the attempt fails when connecting takes
+    /// longer, or when no byte was sent or received for this long (`URLRequest.timeoutInterval`).
     public let timeout: TimeInterval
+    /// Hard bound in seconds on the whole attempt (connect, send, the full answer), or nil. The client sets it to
+    /// `timeout` for JSON calls and leaves it nil for transfers (a file upload, a results download), which may take
+    /// longer than `timeout` as long as bytes keep moving.
+    public let deadline: TimeInterval?
 
+    /// A request with no `deadline` (the 1.0.0 form).
     public init(method: String, url: URL, headers: [String: String], body: Data?, timeout: TimeInterval) {
+        self.init(method: method, url: url, headers: headers, body: body, timeout: timeout, deadline: nil)
+    }
+
+    /// Since 1.1.0.
+    @_disfavoredOverload
+    public init(
+        method: String, url: URL, headers: [String: String], body: Data?, timeout: TimeInterval,
+        deadline: TimeInterval?
+    ) {
         self.method = method
         self.url = url
         self.headers = headers
         self.body = body
         self.timeout = timeout
+        self.deadline = deadline
     }
 
     /// A header value by name (any case).
@@ -26,7 +42,9 @@ public struct HTTPRequest: Sendable, CustomStringConvertible, CustomDebugStringC
     public var description: String { "HTTPRequest(\(method) \(url.absoluteString))" }
     public var debugDescription: String { description }
     public var customMirror: Mirror {
-        Mirror(self, children: ["method": method, "url": url.absoluteString, "timeout": timeout])
+        Mirror(
+            self,
+            children: ["method": method, "url": url.absoluteString, "timeout": timeout, "deadline": deadline as Any])
     }
 }
 
@@ -48,7 +66,8 @@ public struct HTTPResponse: Sendable {
     public func header(_ name: String) -> String? { headers[name.lowercased()] }
 }
 
-/// An HTTP answer whose body arrives in chunks (used for result downloads).
+/// An HTTP answer whose body arrives in chunks (used for result downloads). The body should be pull-based: read from
+/// the network only when the next chunk is asked for, holding a bounded buffer meanwhile.
 public struct HTTPStreamingResponse: Sendable {
     public let status: Int
     /// Header names in lower case.
@@ -106,15 +125,22 @@ public struct TransportError: Error, Sendable, CustomStringConvertible {
 ///
 /// Rules for an implementation:
 /// - send the request as given (method, URL, headers, body) and never follow redirects (return the 3xx answer);
-/// - bound each call by `request.timeout` and throw `TransportError(.timeout)` when it passes;
+/// - use `request.timeout` as an idle timeout and `request.deadline` (when set) as a bound on the whole call, and
+///   throw `TransportError(.timeout)` when one passes;
 /// - throw `TransportError(.connection)` when no answer arrived;
 /// - throw `CancellationError` (or let the task's cancellation surface) when the calling task is cancelled.
+///
+/// The client also enforces the bounds itself, so a transport that ignores them cannot hang a call: `deadline` around
+/// `send`; `timeout` around `stream` up to the head and around each read of a results download (`results`,
+/// `resultsStream`, `download`); and, for a file upload (no `deadline`, and no progress the client can see),
+/// `timeout + size ÷ 128 KiB/s` for the upload plus `timeout` for the answer.
 public protocol HTTPTransport: Sendable {
     /// Sends a request and returns the complete answer.
     func send(_ request: HTTPRequest) async throws -> HTTPResponse
 
     /// Sends a request and returns the answer as soon as its head arrived, with the body as a stream. The default
-    /// implementation calls `send` and yields the body in one chunk.
+    /// implementation calls `send` and yields the body in one chunk, so the client's `timeout` then bounds the whole
+    /// download: implement `stream` to download large files through a custom transport.
     func stream(_ request: HTTPRequest) async throws -> HTTPStreamingResponse
 }
 
@@ -126,5 +152,14 @@ extension HTTPTransport {
             continuation.finish()
         }
         return HTTPStreamingResponse(status: response.status, headers: response.headers, body: body, cancel: {})
+    }
+}
+
+extension NSLock {
+    /// `withLock` needs macOS 13; the package supports macOS 12.
+    func sync<T>(_ body: () throws -> T) rethrows -> T {
+        lock()
+        defer { unlock() }
+        return try body()
     }
 }

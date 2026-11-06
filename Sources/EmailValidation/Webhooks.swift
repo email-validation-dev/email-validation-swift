@@ -73,6 +73,21 @@ public func verifyWebhook(
     try verifyWebhook(payload: Data(payload.utf8), headers: headers, secret: secret, tolerance: tolerance, now: now)
 }
 
+/// Verifies a webhook delivery given as text (the raw body, encoded as UTF-8 for the signature check) whose headers
+/// may carry several values (joined with a space).
+///
+/// Disfavoured so that a call with untyped empty headers (`[:]`) still resolves as it did in 1.0.0.
+@_disfavoredOverload
+public func verifyWebhook(
+    payload: String,
+    headers: [String: [String]],
+    secret: String,
+    tolerance: TimeInterval = Vocabulary.defaultWebhookTolerance,
+    now: Date = Date()
+) throws -> WebhookEvent {
+    try verifyWebhook(payload: Data(payload.utf8), headers: headers, secret: secret, tolerance: tolerance, now: now)
+}
+
 /// Verifies a webhook delivery whose headers may carry several values (joined with a space).
 public func verifyWebhook(
     payload: Data,
@@ -97,17 +112,19 @@ public func verifyWebhook(
 
     let key = try webhookKey(secret)
     let signed = Data("\(msgId).\(timestamp).".utf8) + payload
-    for entry in signatures.split(separator: " ", omittingEmptySubsequences: false) {
+    // Entries are separated by spaces; a stack that joins repeated header lines with ", " leaves a trailing comma.
+    for spaced in signatures.split(separator: " ") {
+        let entry = spaced.hasSuffix(",") ? spaced.dropLast() : spaced[...]
         guard let comma = entry.firstIndex(of: ",") else { continue }
         guard entry[..<comma] == "v1", let given = Data(base64Encoded: String(entry[entry.index(after: comma)...]))
         else { continue }
         // Constant-time comparison.
         if HMAC<SHA256>.isValidAuthenticationCode(given, authenticating: signed, using: key) {
-            do {
-                return try JSONDecoder().decode(WebhookEvent.self, from: payload)
-            } catch {
-                throw WebhookVerificationError(.invalidBody)
-            }
+            // Any JSON object is an event (forward compatible); anything else is refused.
+            guard (try? JSONSerialization.jsonObject(with: payload)) is [String: Any],
+                let event = try? JSONDecoder().decode(WebhookEvent.self, from: payload)
+            else { throw WebhookVerificationError(.invalidBody) }
+            return event
         }
     }
     throw WebhookVerificationError(.noMatchingSignature)

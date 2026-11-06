@@ -21,13 +21,13 @@ public final class EmailValidationClient: Sendable, CustomStringConvertible, Cus
     CustomReflectable
 {
     /// Version of this SDK (also sent in the `User-Agent`).
-    public static let sdkVersion = "1.0.0"
+    public static let sdkVersion = "1.1.0"
     /// `User-Agent` sent with every request.
     public static let userAgent = "email-validation-swift/\(sdkVersion)"
 
     /// The client's options. Its text forms hide the API key.
     public let configuration: Configuration
-    /// Bulk jobs: `create`, `get`, `start`, `cancel`, `results`, `resultsStream`, `wait`.
+    /// Bulk jobs: `create`, `get`, `start`, `cancel`, `results`, `resultsStream`, `download`, `wait`.
     public let bulk: BulkJobs
 
     let core: Core
@@ -37,13 +37,15 @@ public final class EmailValidationClient: Sendable, CustomStringConvertible, Cus
     /// - Parameters:
     ///   - apiKey: your API key (`ev_live_…`). Keep it on your server.
     ///   - baseURL: default `https://api.email-validation.org`.
-    ///   - timeout: per-attempt timeout in seconds (default 30). A check may take up to 15 s on our side: keep this a
-    ///     few seconds above the `timeout` you pass to `validate`.
+    ///   - timeout: per-attempt timeout in seconds (default 30). For JSON calls it bounds the whole attempt; for
+    ///     transfers (a file upload, a results download) it is an idle timeout: they fail only when no byte moved for
+    ///     this long. A check may take up to 15 s on our side: keep this a few seconds above the `timeout` you pass to
+    ///     `validate`. Every operation also takes `requestTimeout:` (since 1.1.0) to replace it for that one call.
     ///   - maxRetries: retries after 429/503 answers and failed reads (default 2; negative counts as 0).
     ///   - maxRetryWait: longest wait between retries the client accepts before giving up (default 10 s).
     ///   - transport: the HTTP layer (default `URLSessionTransport()`).
     /// - Throws: `InvalidArgumentError` for an empty key or one containing whitespace, a base URL that is not
-    ///   `http(s)://…`, or a timeout that is not above 0.
+    ///   `http(s)://…`, or a timeout that is not a finite number above 0.
     public convenience init(
         apiKey: String,
         baseURL: String = Vocabulary.defaultBaseURL,
@@ -85,13 +87,34 @@ public final class EmailValidationClient: Sendable, CustomStringConvertible, Cus
         timeout: Int? = nil,
         fresh: Bool? = nil
     ) async throws -> ValidationResult {
+        try await validate(email, ipAddress: ipAddress, timeout: timeout, fresh: fresh, requestTimeout: nil)
+    }
+
+    /// `validate` with `requestTimeout`: replaces the client `timeout` for this call (seconds, above 0; nil keeps the
+    /// client's). Since 1.1.0.
+    @_disfavoredOverload
+    public func validate(
+        _ email: String,
+        ipAddress: String? = nil,
+        timeout: Int? = nil,
+        fresh: Bool? = nil,
+        requestTimeout: TimeInterval?
+    ) async throws -> ValidationResult {
         let body = ValidateBody(email: email, ipAddress: ipAddress, timeout: timeout, fresh: fresh)
-        return try await core.json(Call(method: "POST", path: "/v1/validate", json: try Core.encode(body)))
+        return try await core.json(
+            Call(
+                method: "POST", path: "/v1/validate", json: try Core.encode(body),
+                timeout: try Core.checkRequestTimeout(requestTimeout)))
     }
 
     /// Balance, debt, pending credits and credit lots.
-    public func credits() async throws -> Credits {
-        try await core.json(Call(method: "GET", path: "/v1/credits"))
+    public func credits() async throws -> Credits { try await credits(requestTimeout: nil) }
+
+    /// `credits` with `requestTimeout` (seconds, above 0; nil keeps the client `timeout`). Since 1.1.0.
+    @_disfavoredOverload
+    public func credits(requestTimeout: TimeInterval?) async throws -> Credits {
+        try await core.json(
+            Call(method: "GET", path: "/v1/credits", timeout: try Core.checkRequestTimeout(requestTimeout)))
     }
 
     /// Credit usage by day (default) or by API key.
@@ -103,16 +126,31 @@ public final class EmailValidationClient: Sendable, CustomStringConvertible, Cus
     public func usage(from: String? = nil, to: String? = nil, groupBy: UsageGroupBy? = nil) async throws
         -> UsageResponse
     {
+        try await usage(from: from, to: to, groupBy: groupBy, requestTimeout: nil)
+    }
+
+    /// `usage` with `requestTimeout` (seconds, above 0; nil keeps the client `timeout`). Since 1.1.0.
+    @_disfavoredOverload
+    public func usage(
+        from: String? = nil, to: String? = nil, groupBy: UsageGroupBy? = nil, requestTimeout: TimeInterval?
+    ) async throws -> UsageResponse {
         var query: [(String, String)] = []
         if let from { query.append(("from", from)) }
         if let to { query.append(("to", to)) }
         if let groupBy { query.append(("group_by", groupBy.rawValue)) }
-        return try await core.json(Call(method: "GET", path: "/v1/usage", query: query))
+        return try await core.json(
+            Call(
+                method: "GET", path: "/v1/usage", query: query, timeout: try Core.checkRequestTimeout(requestTimeout)))
     }
 
     /// Public service status (no credits).
-    public func status() async throws -> ServiceStatus {
-        try await core.json(Call(method: "GET", path: "/v1/status"))
+    public func status() async throws -> ServiceStatus { try await status(requestTimeout: nil) }
+
+    /// `status` with `requestTimeout` (seconds, above 0; nil keeps the client `timeout`). Since 1.1.0.
+    @_disfavoredOverload
+    public func status(requestTimeout: TimeInterval?) async throws -> ServiceStatus {
+        try await core.json(
+            Call(method: "GET", path: "/v1/status", timeout: try Core.checkRequestTimeout(requestTimeout)))
     }
 
     public var description: String { "EmailValidationClient(\(configuration.summary))" }
@@ -126,7 +164,7 @@ extension EmailValidationClient {
         let apiKey: String
         /// Without trailing slashes.
         public let baseURL: String
-        /// Per-attempt timeout in seconds.
+        /// Per-attempt timeout in seconds: the whole attempt for JSON calls, the idle timeout for transfers.
         public let timeout: TimeInterval
         public let maxRetries: Int
         /// Seconds.
@@ -148,7 +186,9 @@ extension EmailValidationClient {
             guard base.hasPrefix("http://") || base.hasPrefix("https://"), URL(string: base) != nil else {
                 throw InvalidArgumentError("`baseURL` must be an http(s) URL.")
             }
-            guard timeout > 0 else { throw InvalidArgumentError("`timeout` must be more than 0 seconds.") }
+            guard timeout.isFinite, timeout > 0 else {
+                throw InvalidArgumentError("`timeout` must be a finite number of seconds above 0.")
+            }
             self.apiKey = apiKey
             self.baseURL = base
             self.timeout = timeout
@@ -215,11 +255,18 @@ struct Call: Sendable {
     var contentType: String? = nil
     var accept = "application/json"
     var headers: [String: String] = [:]
+    /// `requestTimeout` of the call; nil means the client's `timeout`.
+    var timeout: TimeInterval?
+    /// A file upload or a results download: `timeout` is an idle timeout, with no bound on the whole attempt.
+    var transfer: Bool
 
     init(
         method: String, path: String, query: [(String, String)] = [], json: Data? = nil, body: Data? = nil,
-        contentType: String? = nil, accept: String = "application/json", headers: [String: String] = [:]
+        contentType: String? = nil, accept: String = "application/json", headers: [String: String] = [:],
+        timeout: TimeInterval? = nil, transfer: Bool = false
     ) {
+        self.timeout = timeout
+        self.transfer = transfer
         self.method = method
         self.path = path
         self.query = query
@@ -271,6 +318,15 @@ final class Core: Sendable {
         return try encoder.encode(value)
     }
 
+    /// `requestTimeout` checked: nil or a finite number of seconds above 0.
+    static func checkRequestTimeout(_ value: TimeInterval?) throws -> TimeInterval? {
+        guard let value else { return nil }
+        guard value.isFinite, value > 0 else {
+            throw InvalidArgumentError("`requestTimeout` must be a finite number of seconds above 0.")
+        }
+        return value
+    }
+
     /// Sends a JSON call and decodes the answer.
     func json<T: Decodable>(_ call: Call) async throws -> T {
         let transport = self.transport
@@ -314,8 +370,10 @@ final class Core: Sendable {
         ]
         if let contentType = call.contentType { headers["content-type"] = contentType }
         for (name, value) in call.headers { headers[name.lowercased()] = value }
+        let timeout = call.timeout ?? configuration.timeout
         return HTTPRequest(
-            method: call.method, url: url, headers: headers, body: call.body, timeout: configuration.timeout)
+            method: call.method, url: url, headers: headers, body: call.body, timeout: timeout,
+            deadline: call.transfer ? nil : timeout)
     }
 
     private static let unreserved = CharacterSet(
@@ -325,18 +383,44 @@ final class Core: Sendable {
         value.addingPercentEncoding(withAllowedCharacters: unreserved) ?? value
     }
 
-    /// The retry loop: returns a 2xx answer or throws an `EmailValidationError`.
+    /// How the retry loop bounds one attempt, whatever the transport does.
+    enum AttemptBound {
+        /// `request.deadline` (JSON calls). A file upload has none; through a caller's transport, whose progress the
+        /// client cannot see, it gets `timeout + size ÷ 128 KiB/s` for the upload plus `timeout` for the answer.
+        case call
+        /// `request.timeout` up to the answer's head (a streamed download, whose reads are then bounded one by one).
+        case head
+        /// The attempt bounds itself (a whole-body download read in bounded pieces).
+        case inside
+    }
+
+    /// The bound of one attempt of `request` (nil: none).
+    func bound(_ kind: AttemptBound, _ request: HTTPRequest) -> TimeInterval? {
+        switch kind {
+        case .head: return request.timeout
+        case .inside: return nil
+        case .call:
+            if let deadline = request.deadline { return deadline }
+            guard let body = request.body, !(transport is URLSessionTransport) else { return nil }
+            return 2 * request.timeout + Double(body.count) / URLSessionTransport.uploadRate
+        }
+    }
+
+    /// The retry loop: returns a 2xx answer or throws an `EmailValidationError`. Each attempt is bounded here (see
+    /// `AttemptBound`), so a transport that ignores its timeouts cannot hang a call.
     func send<R: AttemptResponse>(
         _ call: Call,
-        via attempt: @Sendable (HTTPRequest) async throws -> R
+        bound kind: AttemptBound = .call,
+        via attempt: @escaping @Sendable (HTTPRequest) async throws -> R
     ) async throws -> R {
         let request = try request(for: call)
+        let bound = bound(kind, request)
         var attemptNumber = 0
         while true {
             if Task.isCancelled { throw Self.aborted(CancellationError()) }
             let response: R
             do {
-                response = try await attempt(request)
+                response = try await withDeadline(bound) { try await attempt(request) }
             } catch {
                 if Task.isCancelled || error is CancellationError { throw Self.aborted(error) }
                 let timedOut = (error as? TransportError)?.kind == .timeout
@@ -352,9 +436,10 @@ final class Core: Sendable {
 
             if (200..<300).contains(response.status) { return response }
 
+            // An error body is small: bounded so a stream that never ends cannot hang the call.
+            let body = (try? await withDeadline(request.timeout) { await response.errorBody() }) ?? Data()
             let error = Self.apiError(
-                status: response.status, headers: response.headers, body: await response.errorBody(),
-                now: environment.now())
+                status: response.status, headers: response.headers, body: body, now: environment.now())
             let retryable = (response.status == 429 || response.status == 503) && error.code != .keyDailyCap
             if retryable && attemptNumber < configuration.maxRetries {
                 let wait = error.retryAfter.map(Double.init) ?? backoff(attemptNumber)
