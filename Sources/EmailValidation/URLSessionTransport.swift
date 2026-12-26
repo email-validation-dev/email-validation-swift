@@ -9,14 +9,17 @@ import Foundation
 /// proxy or other connection options; the transport copies it.
 ///
 /// Timeouts: with `request.deadline` (JSON calls) the whole call is bounded by it and `URLRequest.timeoutInterval` is
-/// `request.timeout`. Without it (transfers) `request.timeout` is an idle timeout kept by the transport itself: the call
-/// fails only when no byte was sent or received for that long (`URLRequest.timeoutInterval` does not see upload
-/// progress, so it is not used for that). URLSession reports upload progress when it hands a block (about 1 MB) to the
-/// socket, not when the bytes leave the machine, so until the answer's head arrives an upload may be silent for
+/// the larger of `request.timeout` and the deadline. Without it (transfers) `request.timeout` is an idle timeout kept
+/// by the transport itself: the call fails only when no byte was sent or received for that long
+/// (`URLRequest.timeoutInterval` does not see upload progress, so it is not used for that). URLSession reports upload
+/// progress when it hands a block (about 1 MB) to the socket, not when the bytes leave the machine, so until the
+/// answer's head arrives an upload may be silent for
 /// `timeout + min(size, 4 MiB) ÷ 128 KiB/s` while the send buffer drains (the drain allowance; the connection
 /// phase of an upload falls under the same bound). A streamed body is read from the network only as fast as it is
 /// consumed: at most about 1 MB waits in memory, then the transfer pauses until the next read, and its idle timer runs
-/// only while a read waits for data (never while the caller is busy with a chunk).
+/// only while a read waits for data (never while the caller is busy with a chunk). On Linux, FoundationNetworking
+/// cannot pause a transfer (it hands every block to the delegate queue as an operation of its own), so there the body
+/// is read as fast as it arrives and waits in memory until it is consumed; the idle timer works the same.
 public final class URLSessionTransport: HTTPTransport {
     private let configuration: URLSessionConfiguration
     /// Bytes per second assumed for draining the send buffer; tests pass a faster rate.
@@ -124,10 +127,24 @@ public final class URLSessionTransport: HTTPTransport {
         return exchange
     }
 
+    /// `URLRequest.timeoutInterval` for a bound of `seconds`. On Linux, FoundationNetworking keeps only whole seconds
+    /// (`Int(timeoutInterval)`: 1.6 s became 1 s, 0.3 s became 0) and its timer then cut a call before the client's
+    /// own deadline, so the interval is rounded up there; the transport's own deadline keeps the exact bound.
+    static func sessionTimeout(_ seconds: TimeInterval) -> TimeInterval {
+        #if canImport(FoundationNetworking)
+            return seconds.rounded(.up)
+        #else
+            return seconds
+        #endif
+    }
+
     static func urlRequest(for request: HTTPRequest) -> URLRequest {
         var urlRequest = URLRequest(url: request.url)
         urlRequest.httpMethod = request.method
-        urlRequest.timeoutInterval = request.deadline == nil ? transferBackstop : request.timeout
+        // A JSON call's deadline can be above its timeout (a list upload's drain allowance): URLSession must not cut
+        // the upload before it.
+        let bound = request.deadline.map { max(request.timeout, $0) } ?? transferBackstop
+        urlRequest.timeoutInterval = sessionTimeout(bound)
         urlRequest.httpShouldHandleCookies = false
         for (name, value) in request.headers { urlRequest.setValue(value, forHTTPHeaderField: name) }
         urlRequest.httpBody = request.body
@@ -247,6 +264,9 @@ private final class Exchange: @unchecked Sendable {
     /// Extra seconds of silence allowed before the head of an upload's answer (the drain allowance): progress is
     /// reported when a block reaches the socket, and nothing is reported while the send buffer drains.
     private let drainAllowance: TimeInterval
+    /// Whether any body byte was reported as sent: until then (connecting, the TLS handshake) nothing can be
+    /// draining, so the plain idle timeout applies.
+    private var uploadStarted = false
     private var headWaiter: CheckedContinuation<HTTPStreamHead, any Error>?
     private var readWaiter: CheckedContinuation<Data?, any Error>?
     /// When the pending read started waiting; nil while no read waits (the caller is busy, or reading the buffer).
@@ -261,8 +281,8 @@ private final class Exchange: @unchecked Sendable {
 
     private var ended: Bool { failure != nil || finished }
 
-    /// Fails the transfer when no byte moved for `idle` seconds: before the head (with the drain allowance for an
-    /// upload), then only while a read waits for data.
+    /// Fails the transfer when no byte moved for `idle` seconds: before the head (with the drain allowance once an
+    /// upload has sent its first bytes), then only while a read waits for data.
     private func watch(_ idle: TimeInterval) {
         Task { [weak self] in
             let step = min(max(idle / 4, 0.005), 1)
@@ -288,9 +308,10 @@ private final class Exchange: @unchecked Sendable {
         let idleFor: TimeInterval
         let limit: TimeInterval
         if headValue == nil {
-            // Connecting, uploading, waiting for the answer: an upload's send buffer may still be draining.
+            // Connecting, uploading, waiting for the answer: once the upload has started, its send buffer may still
+            // be draining.
             idleFor = now - lastActivity
-            limit = idle + drainAllowance
+            limit = uploadStarted ? idle + drainAllowance : idle
         } else if let since = readWaitingSince {
             idleFor = now - max(lastActivity, since)
             limit = idle
@@ -310,6 +331,7 @@ private final class Exchange: @unchecked Sendable {
 
     func progressed() {
         condition.lock()
+        uploadStarted = true
         lastActivity = ProcessInfo.processInfo.systemUptime
         condition.unlock()
     }

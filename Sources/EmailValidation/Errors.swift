@@ -168,9 +168,14 @@ enum Messages {
     static let aborted = "The request was aborted."
     static let badJobId = "Not a bulk job id (expected job_ followed by 22 letters and digits)."
     static let rangeRefused =
-        "This download cannot be fetched in parts: use filter .all (or one status with escapeFormulas false) and columns .original with a range."
+        "This download cannot be fetched in parts: use filter .all (or .valid, .invalid or .unknown alone with escapeFormulas false) and columns .original with a range."
+    static let partMismatch = "The partial download does not match the result file."
+    static func notCSV(_ status: Int, _ type: String) -> String {
+        "The API answered with something other than CSV (HTTP \(status), \(type))."
+    }
     static func unexpectedStatus(_ status: Int) -> String { "Unexpected HTTP \(status) from the API." }
+    /// The status only when it is one of ours: the answer could quote the key.
     static func stillWaiting(_ id: String, _ status: BulkJobStatus) -> String {
-        "Bulk job \(id) is still \(status.rawValue)."
+        "Bulk job \(id) is still \(status.isKnown ? status.rawValue : "in an unknown state")."
     }
 }

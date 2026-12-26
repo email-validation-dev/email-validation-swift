@@ -4,6 +4,81 @@ All notable changes to the Swift SDK. The format follows [Keep a Changelog](http
 and the SDK uses [Semantic Versioning](https://semver.org/): a new vocabulary value, option or operation is a minor
 release; a removed or renamed public symbol is a major one. The SDK targets API v1 (`/v1/…`).
 
+## [1.2.0] - 2026-12-26
+
+### Added
+
+- `bulk.create` (every form) sends an `Idempotency-Key`, the same on every attempt of one call, so a list sent again
+  after a lost answer makes one job and is charged once. It is now retried after a network failure or a timeout, and
+  after a `409` with `Retry-After` (the first upload is still being stored). `idempotencyKey:` sets your own key, for a
+  program that may run twice.
+
+### Fixed
+
+- Security fixes. Please update to 1.2.0.
+- `validate`, `bulk.start` and `bulk.cancel` are sent again after a `429` or `503` only when the answer is the API's
+  own. The error page of a proxy or gateway in between does not say whether the API got the request, and a check sent
+  twice is charged twice: the call now ends with the error. Reads, and `bulk.create` with its key, are sent again as
+  before.
+- Results are taken only from an answer that says `text/csv`. When something in between answers with a web page (a
+  company proxy, the sign-in page of a hotel network), the call ends with an error that names the status and the type.
+  Before, that page was handed over as the results, and a download replaced an older file with it. If you put an HTTP
+  client of your own into the SDK, it has to pass the answer's `Content-Type` on: without it, results are refused.
+
+## [1.1.1] - not released separately (included in 1.2.0)
+
+Bug fixes, and one stricter check: the base URL must be `https://` (plain `http://` only to `localhost`, `127.0.0.1` or
+`[::1]`) and must name a host, so a mistyped one fails when the client is created.
+
+### Changed
+
+- `baseURL` must be an `https://` URL; plain `http://` is accepted only for `localhost`, `127.0.0.1` and `[::1]` (local
+  testing). Any other `http://` base URL is now refused when the client is created.
+- Docs: the README and the initializer's documentation state the base URL rule above (`https://`; plain `http://` only
+  to `localhost`, `127.0.0.1` or `[::1]`).
+- Docs: the README and the doc comment give the validate `timeout:` as 5 to 15 seconds with a service default of 10
+  (since 2026-11-10); the 1.1.0 README still said 15. Nothing changes in the code: the SDK sends no `timeout` unless you
+  pass one.
+- Docs: a `bulk.create` that ends in a `.timeout` or `.connectionError`, or is cancelled (code `.aborted`), may still
+  have created the job (and, unless `start` was off, charged it). The README says to look for it under **Bulk lists** in
+  the dashboard before uploading the list again. A webhook reaches only the job's own `webhookEndpointId:` endpoint, and
+  only when the job ends.
+- Docs: the README and the transport's documentation say that on Linux a `resultsStream` body is read as fast as it
+  arrives (FoundationNetworking cannot pause a transfer), so the about 1 MB limit does not hold there and the rest
+  waits in memory until you iterate. `download` reads through the same stream and behaves the same way. The SDK's
+  tests now all run on Linux too.
+- Docs: "Bring your own HTTP client" lists what a transport of your own must do: never resend, send every request other
+  than GET on a fresh connection, and close a connection whose answer was not read to the end.
+- A list of addresses may take up to 32 seconds longer than `timeout`.
+- `bulk.download` writes a `.part` file beside the path and moves it onto the path when complete. A second call
+  downloads again.
+
+### Fixed
+
+- Reliability fixes for list runs. Please update.
+- Fixes for list downloads. Please update to 1.2.0.
+- Docs: the 1.1.0 README said that there is no idempotency header. That was wrong: the API takes an `Idempotency-Key`
+  for a list.
+- Builds outside Apple platforms no longer depend on another file's import: `Bulk.swift`, which uses `URLError`, now
+  imports FoundationNetworking itself where it exists (Linux, Windows), like the transport does. The README and the
+  docs page say the SDK is tested on macOS and Linux, and not on Windows.
+- A `baseURL` that names no host is now refused with `InvalidArgumentError` when the client is created, instead of
+  creating a client whose every call fails. That covers `https:///v1` (`v1` is a path, not a host; `https://` and
+  `https:///` were already refused). It also covers an authority with only a user info, a port or empty brackets
+  (`https://user@/v1`, `https://:8443`, `https://[]`), `https://[::]`, a host of only dots, a bad percent escape, and a
+  percent-encoded dot or space. A host with an ASCII space or control character is refused the same way, so a base URL
+  read from an env file with a trailing newline now fails at construction.
+- A file upload that cannot connect (before its first body byte is sent) now times out after `timeout`. It could take
+  `timeout` plus the drain allowance.
+- On Linux, `URLSessionTransport` rounds `URLRequest.timeoutInterval` up to whole seconds. FoundationNetworking keeps
+  only the whole seconds of it, so its own timer could cut a call before the client's deadline: a large
+  `bulk.create(emails:)` whose deadline was 1.6 s ended with `.timeout` after 1 s. The client's deadline still bounds
+  the call exactly.
+
+### Security
+
+- Security fixes. Please update to 1.2.0.
+
 ## [1.1.0] - 2026-11-06
 
 One behaviour for retries, timeouts, errors, bulk transfers and webhooks across the official SDKs.
@@ -35,6 +110,7 @@ code: unapplied references such as `client.credits` or `client.bulk.start`, prot
   variable with that type, or take `ResultsDownload.Iterator`.
 
 ### Fixed
+- Reliability fixes for list runs. Please update.
 - Cancelling the task that iterates a `resultsStream` ended the loop as if the file were complete; it now throws
   `.aborted`. Every failure while iterating is an `EmailValidationError` (`.timeout`, `.connectionError`,
   `.aborted`), never a raw `TransportError`, `URLError` or `CancellationError`.
@@ -55,12 +131,6 @@ code: unapplied references such as `client.credits` or `client.bulk.start`, prot
 - `resultsStream` buffered the whole body without bound and read it byte by byte; it now reads only as fast as it is
   consumed (about 1 MB at most in memory) and pauses the transfer, without timing out, while the caller is busy. It
   is no longer compiled out on Linux (Linux builds are not tested yet).
-- `URLSessionTransport` runs every request through its delegate, so a redirect is refused on every platform (tested
-  against a real local socket: the 3xx is returned and its target sees no request).
-- On Linux, requests other than GET go on a fresh connection (`Connection: close`, a session of their own), so
-  libcurl cannot re-send a check on a dead reused connection (written for Linux, not tested there yet). On Apple
-  platforms a local dead-socket test proves URLSession sends a `POST /v1/validate`, `bulk.start` and `bulk.cancel`
-  once.
 - `timeout: .infinity` is refused like 0 and negative values.
 - `verifyWebhook` refuses a signed body that is JSON but not an object (`invalidBody`), and verifies signatures
   joined with `, ` or several spaces (a stack that joins repeated header lines).
@@ -71,6 +141,10 @@ code: unapplied references such as `client.credits` or `client.bulk.start`, prot
   server builds on the fly (several statuses, `.emailOnly`, one status with formula escaping) are sent chunked, so
   such a cut ends `results`, a stream or `download` without an error. The resumable shapes are sent with their length,
   where a cut always throws.
+
+### Security
+
+- Security fixes. Please update to 1.1.0 or later.
 
 ## [1.0.1] - not released separately (included in 1.1.0)
 

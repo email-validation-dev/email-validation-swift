@@ -1,5 +1,9 @@
 import Foundation
 
+#if canImport(FoundationNetworking)
+    import FoundationNetworking
+#endif
+
 /// The email column of an uploaded file: a 1-based index (1–512) or a header name. Detected when omitted.
 public enum BulkColumn: Sendable, Hashable, ExpressibleByIntegerLiteral, ExpressibleByStringLiteral {
     case index(Int)
@@ -74,9 +78,9 @@ public struct ResultsDownload: AsyncSequence, Sendable {
     let response: HTTPStreamingResponse
     let reader: ChunkReader
 
-    init(response: HTTPStreamingResponse, idleTimeout: TimeInterval) {
+    init(response: HTTPStreamingResponse, idleTimeout: TimeInterval, key: String) {
         self.response = response
-        reader = ChunkReader(response, idleTimeout: idleTimeout)
+        reader = ChunkReader(response, idleTimeout: idleTimeout, key: key)
     }
 
     /// HTTP status: 200 for the whole file, 206 for a range.
@@ -121,12 +125,14 @@ final class ChunkReader: @unchecked Sendable {
     private var iterator: AsyncThrowingStream<Data, any Error>.Iterator
     private let cancelTransfer: @Sendable () -> Void
     private let idleTimeout: TimeInterval
+    private let key: String
     private var ended = false
 
-    init(_ response: HTTPStreamingResponse, idleTimeout: TimeInterval) {
+    init(_ response: HTTPStreamingResponse, idleTimeout: TimeInterval, key: String) {
         iterator = response.body.makeAsyncIterator()
         cancelTransfer = response.cancel
         self.idleTimeout = idleTimeout
+        self.key = key
     }
 
     /// Stops the transfer; later reads return nil.
@@ -139,7 +145,7 @@ final class ChunkReader: @unchecked Sendable {
         do {
             return try await read()
         } catch {
-            throw Self.familyError(error)
+            throw Self.familyError(error, key: key)
         }
     }
 
@@ -170,17 +176,18 @@ final class ChunkReader: @unchecked Sendable {
         try await iterator.next()
     }
 
-    static func familyError(_ error: any Error) -> EmailValidationError {
+    static func familyError(_ error: any Error, key: String) -> EmailValidationError {
         if let error = error as? EmailValidationError { return error }
-        if error is CancellationError || Task.isCancelled { return Core.aborted(error) }
+        let cause = transportError(error, key)
+        if error is CancellationError || Task.isCancelled { return Core.aborted(cause) }
         let timedOut =
             (error as? TransportError)?.kind == .timeout || (error as? URLError)?.code == .timedOut
         if timedOut {
             return EmailValidationError(
-                kind: .connection, status: 0, code: .timeout, message: Messages.timeout, underlyingError: error)
+                kind: .connection, status: 0, code: .timeout, message: Messages.timeout, underlyingError: cause)
         }
         return EmailValidationError(
-            kind: .connection, status: 0, code: .connectionError, message: Messages.connection, underlyingError: error)
+            kind: .connection, status: 0, code: .connectionError, message: Messages.connection, underlyingError: cause)
     }
 }
 
@@ -191,7 +198,9 @@ final class ChunkReader: @unchecked Sendable {
 public struct BulkJobs: Sendable {
     let core: Core
 
-    /// Creates a job from a list of addresses (sent as JSON, up to 100,000 addresses / 4 MB).
+    /// Creates a job from a list of addresses (sent as JSON, up to 100,000 addresses / 4 MB). Every form of `create`
+    /// sends an `Idempotency-Key`, the same on every attempt of the call, so a list sent again after a lost answer
+    /// makes no second job; `idempotencyKey:` sets your own.
     ///
     /// - Parameters:
     ///   - emails: the addresses.
@@ -207,7 +216,7 @@ public struct BulkJobs: Sendable {
     ) async throws -> BulkJob {
         try await create(
             emails: emails, column: column, hasHeader: hasHeader, start: start, webhookEndpointId: webhookEndpointId,
-            requestTimeout: nil)
+            idempotencyKey: nil)
     }
 
     @_disfavoredOverload
@@ -219,12 +228,32 @@ public struct BulkJobs: Sendable {
         webhookEndpointId: String? = nil,
         requestTimeout: TimeInterval?
     ) async throws -> BulkJob {
+        try await create(
+            emails: emails, column: column, hasHeader: hasHeader, start: start, webhookEndpointId: webhookEndpointId,
+            idempotencyKey: nil, requestTimeout: requestTimeout)
+    }
+
+    /// `create(emails:)` with your own `Idempotency-Key`. Since 1.2.0.
+    ///
+    /// - Parameter idempotencyKey: 1 to 255 visible ASCII characters without spaces. Use the same key for the same
+    ///   list, such as the SHA-256 of it, and a second run of your program gets the first job instead of a second one.
+    ///   nil, as in the forms without it, sends a new random key, which protects only this call's own retries.
+    public func create(
+        emails: [String],
+        column: BulkColumn? = nil,
+        hasHeader: Bool? = nil,
+        start: Bool? = nil,
+        webhookEndpointId: String? = nil,
+        idempotencyKey: String?,
+        requestTimeout: TimeInterval? = nil
+    ) async throws -> BulkJob {
         let query = Self.createQuery(
             column: column, hasHeader: hasHeader, start: start, webhookEndpointId: webhookEndpointId)
         let json = try Core.encode(["emails": emails])
         return try await core.json(
             Call(
                 method: "POST", path: "/v1/bulk", query: query, json: json,
+                headers: [Call.idempotencyKey: try Self.listKey(idempotencyKey)],
                 timeout: try Core.checkRequestTimeout(requestTimeout)))
     }
 
@@ -258,11 +287,29 @@ public struct BulkJobs: Sendable {
         webhookEndpointId: String? = nil,
         requestTimeout: TimeInterval?
     ) async throws -> BulkJob {
+        try await create(
+            file: file, contentType: contentType, column: column, hasHeader: hasHeader, start: start,
+            webhookEndpointId: webhookEndpointId, idempotencyKey: nil, requestTimeout: requestTimeout)
+    }
+
+    /// `create(file:)` with your own `idempotencyKey` (see `create(emails:)`), such as the SHA-256 of the file. Since
+    /// 1.2.0.
+    public func create(
+        file: Data,
+        contentType: BulkFileType = .csv,
+        column: BulkColumn? = nil,
+        hasHeader: Bool? = nil,
+        start: Bool? = nil,
+        webhookEndpointId: String? = nil,
+        idempotencyKey: String?,
+        requestTimeout: TimeInterval? = nil
+    ) async throws -> BulkJob {
         let query = Self.createQuery(
             column: column, hasHeader: hasHeader, start: start, webhookEndpointId: webhookEndpointId)
         return try await core.json(
             Call(
                 method: "POST", path: "/v1/bulk", query: query, body: file, contentType: contentType.rawValue,
+                headers: [Call.idempotencyKey: try Self.listKey(idempotencyKey)],
                 timeout: try Core.checkRequestTimeout(requestTimeout), transfer: true))
     }
 
@@ -291,8 +338,24 @@ public struct BulkJobs: Sendable {
         requestTimeout: TimeInterval?
     ) async throws -> BulkJob {
         try await create(
+            file: file, contentType: contentType, column: column, hasHeader: hasHeader, start: start,
+            webhookEndpointId: webhookEndpointId, idempotencyKey: nil, requestTimeout: requestTimeout)
+    }
+
+    /// `create(file:)` of text with your own `idempotencyKey` (see `create(emails:)`). Since 1.2.0.
+    public func create(
+        file: String,
+        contentType: BulkFileType = .csv,
+        column: BulkColumn? = nil,
+        hasHeader: Bool? = nil,
+        start: Bool? = nil,
+        webhookEndpointId: String? = nil,
+        idempotencyKey: String?,
+        requestTimeout: TimeInterval? = nil
+    ) async throws -> BulkJob {
+        try await create(
             file: Data(file.utf8), contentType: contentType, column: column, hasHeader: hasHeader, start: start,
-            webhookEndpointId: webhookEndpointId, requestTimeout: requestTimeout)
+            webhookEndpointId: webhookEndpointId, idempotencyKey: idempotencyKey, requestTimeout: requestTimeout)
     }
 
     /// Creates a job from a local file (mapped or read into memory once, so it is sent with its length and the same
@@ -320,10 +383,26 @@ public struct BulkJobs: Sendable {
         webhookEndpointId: String? = nil,
         requestTimeout: TimeInterval?
     ) async throws -> BulkJob {
+        try await create(
+            fileAt: url, contentType: contentType, column: column, hasHeader: hasHeader, start: start,
+            webhookEndpointId: webhookEndpointId, idempotencyKey: nil, requestTimeout: requestTimeout)
+    }
+
+    /// `create(fileAt:)` with your own `idempotencyKey` (see `create(emails:)`). Since 1.2.0.
+    public func create(
+        fileAt url: URL,
+        contentType: BulkFileType = .csv,
+        column: BulkColumn? = nil,
+        hasHeader: Bool? = nil,
+        start: Bool? = nil,
+        webhookEndpointId: String? = nil,
+        idempotencyKey: String?,
+        requestTimeout: TimeInterval? = nil
+    ) async throws -> BulkJob {
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
         return try await create(
             file: data, contentType: contentType, column: column, hasHeader: hasHeader, start: start,
-            webhookEndpointId: webhookEndpointId, requestTimeout: requestTimeout)
+            webhookEndpointId: webhookEndpointId, idempotencyKey: idempotencyKey, requestTimeout: requestTimeout)
     }
 
     /// Creates a job from a stream of file contents. The stream is read to its end once (in 64 KB pieces) before
@@ -338,10 +417,26 @@ public struct BulkJobs: Sendable {
         webhookEndpointId: String? = nil,
         requestTimeout: TimeInterval? = nil
     ) async throws -> BulkJob {
+        try await create(
+            stream: stream, contentType: contentType, column: column, hasHeader: hasHeader, start: start,
+            webhookEndpointId: webhookEndpointId, idempotencyKey: nil, requestTimeout: requestTimeout)
+    }
+
+    /// `create(stream:)` with your own `idempotencyKey` (see `create(emails:)`). Since 1.2.0.
+    public func create(
+        stream: InputStream,
+        contentType: BulkFileType = .csv,
+        column: BulkColumn? = nil,
+        hasHeader: Bool? = nil,
+        start: Bool? = nil,
+        webhookEndpointId: String? = nil,
+        idempotencyKey: String?,
+        requestTimeout: TimeInterval? = nil
+    ) async throws -> BulkJob {
         let data = try Self.readAll(stream)
         return try await create(
             file: data, contentType: contentType, column: column, hasHeader: hasHeader, start: start,
-            webhookEndpointId: webhookEndpointId, requestTimeout: requestTimeout)
+            webhookEndpointId: webhookEndpointId, idempotencyKey: idempotencyKey, requestTimeout: requestTimeout)
     }
 
     /// The job's current state.
@@ -385,7 +480,7 @@ public struct BulkJobs: Sendable {
     ///   - columns: `.original` (default) or `.emailOnly`.
     ///   - escapeFormulas: neutralise spreadsheet formulas in your own cells (default true).
     ///   - range: a byte range of the full file, e.g. `bytes=0-1048575`, to resume a download. Works with filter `.all`
-    ///     (or one status with `escapeFormulas: false`) and columns `.original`; any other shape throws an
+    ///     (or `.valid`, `.invalid` or `.unknown` alone with `escapeFormulas: false`) and columns `.original`; any other shape throws an
     ///     `.invalidRequest` error rather than return the whole file, so joined parts never duplicate data.
     public func results(
         _ jobId: String,
@@ -415,9 +510,9 @@ public struct BulkJobs: Sendable {
         // Streamed and read here in bounded pieces (the head within `timeout`, then each read), so the client bounds
         // the download whatever the transport does; a failure mid-body is retried like any failed GET.
         let response = try await core.send(call, bound: .inside) { request in
-            try await Self.wholeBody(transport, request, refuseWhole: refuseWhole)
+            try await Self.wholeBody(transport, request, refuseWhole: refuseWhole, key: core.configuration.apiKey)
         }
-        if refuseWhole && response.status != 206 { throw Self.rangeRefused(response.status, response.headers) }
+        if refuseWhole && response.status != 206 { throw rangeRefused(response.status, response.headers) }
         return response.body
     }
 
@@ -452,12 +547,28 @@ public struct BulkJobs: Sendable {
     /// Downloads the results CSV into a file, streaming it (never held whole in memory), and returns the file's size
     /// in bytes.
     ///
-    /// With `resume` (default) and a non-empty file already at `fileURL`, it asks only for the missing bytes and
-    /// appends them: a download cut by a network failure continues where it stopped on the next call. A file that is
-    /// already complete is left as is. Resuming needs a shape the server can send in parts (filter `.all`, or one
-    /// status with `escapeFormulas: false`; columns `.original`): another shape throws `InvalidArgumentError`. With
-    /// `resume: false` (or no file yet) the file is created or truncated and written from the start. A failure while
-    /// writing leaves the partial file in place. Since 1.1.0.
+    /// The bytes go into a partial file beside `fileURL`, named after it, the job and the shape:
+    /// `<name>.<job id>.<filter>-<columns>-<escaping>.part` (for example
+    /// `results.csv.job_7Hq2LmX9cV4bN8tR1zK6wD.all-original-escaped.part`), which is moved onto `fileURL` once
+    /// complete. A file already at `fileURL` is replaced only then: if the call fails or is cancelled it stays exactly
+    /// as it was, and it is never read, continued or returned as this job's result, so the same path can be reused
+    /// across jobs. With `resume` (default) the call continues this job's own partial file of the same shape where a
+    /// cut download stopped (a `Range` request for the missing bytes; a complete one is just moved). Only the shapes
+    /// the server sends in parts resume (filter `.all`, or `.valid`, `.invalid` or `.unknown` alone with
+    /// `escapeFormulas: false`; columns `.original`); any other shape downloads from the start, and its partial file is deleted if the call fails.
+    /// `resume: false` starts the partial file over. A second call after a success downloads the file again. Run one
+    /// download per destination at a time. A symbolic link at `fileURL` is followed (its target is replaced, the
+    /// partial file sits beside it), and a file there keeps its permissions. A directory or other non-file at
+    /// `fileURL`, or a link that does not resolve, throws a file error before any request. A part that does not
+    /// continue the partial file throws an `EmailValidationError` (kind `.general`, status 206, code
+    /// `.unexpectedResponse`); the same call fails the same way again, so call again with `resume: false` to start
+    /// over. Since 1.1.0.
+    ///
+    /// The partial file is never opened through a link: a symbolic link, directory or other non-file at its name
+    /// throws a file error before any request, and nothing it points to is read or written. Only this user's own
+    /// partial file with one name is continued; any other file there is replaced, never appended to. A new partial
+    /// file is readable only by this user (mode `0600`; so is a new file at `fileURL` made from it), and a continued
+    /// one is made so.
     @discardableResult
     public func download(
         _ jobId: String,
@@ -468,49 +579,68 @@ public struct BulkJobs: Sendable {
         resume: Bool = true,
         requestTimeout: TimeInterval? = nil
     ) async throws -> Int64 {
-        let size = resume ? Self.fileSize(fileURL) : 0
-        guard size > 0 else {
-            let download = try await resultsStream(
-                jobId, filter: filter, columns: columns, escapeFormulas: escapeFormulas,
-                requestTimeout: requestTimeout)
-            let handle: FileHandle
-            do {
-                FileManager.default.createFile(atPath: fileURL.path, contents: nil)
-                handle = try FileHandle(forWritingTo: fileURL)
-                try handle.truncate(atOffset: 0)
-            } catch {
-                download.cancel()
-                throw error
+        let id = try Self.checkJobId(jobId)
+        _ = try filter?.queryValue()  // checked before the shape key is built from it
+        _ = try Core.checkRequestTimeout(requestTimeout)
+        let shape = Self.shapeKey(filter: filter, columns: columns, escapeFormulas: escapeFormulas)
+        let destination = try Self.destination(fileURL)
+        let part = Self.partURL(for: destination, jobId: id, shape: shape)
+        let resumable = Self.isResumable(filter: filter, columns: columns, escapeFormulas: escapeFormulas)
+        // Before any request: a link or other non-file at the part's name throws here (and is never removed).
+        let partFile = try PartFile.check(part, resume: resume && resumable)
+        do {
+            if partFile.size > 0 {
+                try await continuePart(
+                    partFile, id, filter: filter, columns: columns, escapeFormulas: escapeFormulas,
+                    requestTimeout: requestTimeout)
+            } else {
+                let download = try await openStream(
+                    id, filter: filter, columns: columns, escapeFormulas: escapeFormulas, range: nil,
+                    requestTimeout: requestTimeout, headers: nil)
+                try await Self.write(download, to: partFile, append: false)
             }
-            defer { try? handle.close() }
-            return try await Self.write(download, to: handle)
+            try partFile.seal(destination)
+            _ = try partFile.checked()
+            try Self.move(part, onto: destination)
+        } catch {
+            // A partial file of a shape that cannot resume is of no use to the next call (its name only, never a
+            // directory and never what a link points to).
+            if !resumable { unlink(part.path) }
+            throw error
         }
-        guard Self.isResumable(filter: filter, columns: columns, escapeFormulas: escapeFormulas) else {
-            throw InvalidArgumentError(
-                "Resuming a download needs filter .all (or one status with escapeFormulas false) and columns .original."
-            )
-        }
+        return Self.fileSize(destination)
+    }
+
+    /// Continues the partial file of `size` bytes: appends a 206 that starts at `size`, keeps a complete one, and
+    /// rewrites it from byte 0 when the API sends the whole file.
+    private func continuePart(
+        _ part: PartFile, _ id: String, filter: ResultsFilter?, columns: ResultColumns?, escapeFormulas: Bool?,
+        requestTimeout: TimeInterval?
+    ) async throws {
+        let size = part.size
         let headers = HeaderBox()
         let download: ResultsDownload
         do {
             download = try await openStream(
-                jobId, filter: filter, columns: columns, escapeFormulas: escapeFormulas, range: "bytes=\(size)-",
-                requestTimeout: requestTimeout, headers: headers)
-        } catch let error as EmailValidationError
-            where error.status == 416 && headers.value?["content-range"] == "bytes */\(size)"
-        {
-            return size  // the file is already complete
-        }
-        let handle: FileHandle
-        do {
-            handle = try FileHandle(forWritingTo: fileURL)
-            try handle.seekToEnd()
-        } catch {
-            download.cancel()
+                id, filter: filter, columns: columns, escapeFormulas: escapeFormulas, range: "bytes=\(size)-",
+                requestTimeout: requestTimeout, headers: headers, acceptWhole: true)
+        } catch let error as EmailValidationError where error.status == 416 {
+            if headers.value?["content-range"] == "bytes */\(size)" { return }  // already complete
+            unlink(part.url.path)  // longer than the result file: no prefix of it
             throw error
         }
-        defer { try? handle.close() }
-        return size + (try await Self.write(download, to: handle))
+        guard download.status == 206 else {
+            // The whole file (a shape the API cannot serve in parts): written from byte 0, nothing appended.
+            try await Self.write(download, to: part, append: false)
+            return
+        }
+        let requestId = Core.requestId(download.response.header("x-request-id"), core.configuration.apiKey)
+        guard let (start, total) = Self.parseContentRange(download.contentRange), start == size else {
+            download.cancel()
+            throw Self.partMismatch(requestId)
+        }
+        try await Self.write(download, to: part, append: true)
+        guard try part.checked() == total else { throw Self.partMismatch(requestId) }
     }
 
     /// Polls a job until it is completed, failed, cancelled or expired, or `ready` with an `errorCode` (its start
@@ -569,6 +699,18 @@ public struct BulkJobs: Sendable {
         return query
     }
 
+    /// The caller's `Idempotency-Key`, checked (a line break would add a header), or a new random one:
+    /// `SystemRandomNumberGenerator`, which `random(in:)` uses, is the platform's secure random source.
+    static func listKey(_ given: String?) throws -> String {
+        guard let given else {
+            return (0..<16).map { _ in String(format: "%02x", UInt8.random(in: .min ... .max)) }.joined()
+        }
+        guard (1...255).contains(given.utf8.count), given.utf8.allSatisfy({ (0x21...0x7E).contains($0) }) else {
+            throw InvalidArgumentError("`idempotencyKey` must be 1 to 255 visible ASCII characters without spaces.")
+        }
+        return given
+    }
+
     func resultsCall(
         _ jobId: String, filter: ResultsFilter?, columns: ResultColumns?, escapeFormulas: Bool?, range: String?,
         requestTimeout: TimeInterval?
@@ -585,10 +727,11 @@ public struct BulkJobs: Sendable {
             timeout: try Core.checkRequestTimeout(requestTimeout), transfer: true)
     }
 
-    /// The streamed results call; `headers` (when given) receives the head of the last answer, error or not.
+    /// The streamed results call; `headers` (when given) receives the head of the last answer, error or not. With
+    /// `acceptWhole`, a 2xx other than 206 to a range is returned instead of refused.
     func openStream(
         _ jobId: String, filter: ResultsFilter?, columns: ResultColumns?, escapeFormulas: Bool?, range: String?,
-        requestTimeout: TimeInterval?, headers: HeaderBox?
+        requestTimeout: TimeInterval?, headers: HeaderBox?, acceptWhole: Bool = false
     ) async throws -> ResultsDownload {
         let call = try resultsCall(
             jobId, filter: filter, columns: columns, escapeFormulas: escapeFormulas, range: range,
@@ -599,46 +742,128 @@ public struct BulkJobs: Sendable {
             headers?.set(response.headers)
             return response
         }
-        if range != nil && response.status != 206 {
+        if range != nil && response.status != 206 && !acceptWhole {
             response.cancel()
-            throw Self.rangeRefused(response.status, response.headers)
+            throw rangeRefused(response.status, response.headers)
         }
-        return ResultsDownload(response: response, idleTimeout: call.timeout ?? core.configuration.timeout)
+        return ResultsDownload(
+            response: response, idleTimeout: call.timeout ?? core.configuration.timeout,
+            key: core.configuration.apiKey)
     }
 
     /// One attempt of `results`: the head within `timeout`, then the body read in pieces, each within `timeout`. A 2xx
-    /// other than 206 to a range request is returned with an empty body, its stream closed unread.
-    static func wholeBody(_ transport: any HTTPTransport, _ request: HTTPRequest, refuseWhole: Bool) async throws
-        -> HTTPResponse
+    /// other than 206 to a range request, or one that is not CSV, is returned with an empty body, its stream closed
+    /// unread.
+    static func wholeBody(_ transport: any HTTPTransport, _ request: HTTPRequest, refuseWhole: Bool, key: String)
+        async throws -> HTTPResponse
     {
         let response = try await withDeadline(request.timeout) { try await transport.stream(request) }
         let success = (200..<300).contains(response.status)
-        if !success || (refuseWhole && response.status != 206) {
-            // An error body is small, read within `timeout` like any error body; a refused range is not read at all.
+        if !success || (refuseWhole && response.status != 206) || Core.mediaType(response.headers) != Core.csv {
+            // An error body is small, read within `timeout` like any error body; a refused 2xx is not read at all.
             let body =
                 success ? Data() : (try? await withDeadline(request.timeout) { await response.errorBody() }) ?? Data()
             response.cancel()
             return HTTPResponse(status: response.status, headers: response.headers, body: body)
         }
-        let reader = ChunkReader(response, idleTimeout: request.timeout)
+        let reader = ChunkReader(response, idleTimeout: request.timeout, key: key)
         var body = Data()
         while let chunk = try await reader.read() { body.append(chunk) }
         return HTTPResponse(status: response.status, headers: response.headers, body: body)
     }
 
-    /// Writes every chunk to the file; returns the bytes written.
-    static func write(_ download: ResultsDownload, to handle: FileHandle) async throws -> Int64 {
-        var written: Int64 = 0
+    /// Writes every chunk into the part: appended to the checked part (`append`), or into a new part of this call's
+    /// own. The part is opened only once the answer is there, never through a link. A failure leaves the bytes written
+    /// so far.
+    static func write(_ download: ResultsDownload, to part: PartFile, append: Bool) async throws {
+        let handle: FileHandle
         do {
-            for try await chunk in download {
-                try handle.write(contentsOf: chunk)
-                written += Int64(chunk.count)
-            }
+            handle = append ? try part.append() : try part.create()
         } catch {
             download.cancel()
             throw error
         }
-        return written
+        defer { try? handle.close() }
+        do {
+            for try await chunk in download { try handle.write(contentsOf: chunk) }
+        } catch {
+            download.cancel()
+            throw error
+        }
+    }
+
+    /// Moves `part` onto `destination`, replacing a file there, with one `rename(2)` (atomic on one file system).
+    static func move(_ part: URL, onto destination: URL) throws {
+        guard rename(part.path, destination.path) == 0 else {
+            let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+            throw CocoaError(
+                .fileWriteUnknown,
+                userInfo: [NSFilePathErrorKey: destination.path, NSUnderlyingErrorKey: POSIXError(code)])
+        }
+    }
+
+    /// Settles the destination before any request: a symbolic link at `fileURL` is resolved fully (every link, like
+    /// `realpath`), so the partial file sits beside the real file and the move replaces the link's target, never the
+    /// link; a link that does not resolve, or a directory, FIFO or device at the destination, throws a file error.
+    static func destination(_ fileURL: URL) throws -> URL {
+        var url = fileURL
+        guard var attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else {
+            return url  // nothing there (or not readable: writing the partial file reports it)
+        }
+        if attributes[.type] as? FileAttributeType == .typeSymbolicLink {
+            guard let resolved = realpath(url.path, nil) else { throw fileError(url, errno) }
+            url = URL(fileURLWithPath: String(cString: resolved))
+            free(resolved)
+            guard let target = try? FileManager.default.attributesOfItem(atPath: url.path) else { return url }
+            attributes = target
+        }
+        switch attributes[.type] as? FileAttributeType {
+        case .typeRegular?: return url
+        case .typeDirectory?: throw fileError(url, EISDIR)
+        default: throw fileError(url, EINVAL)  // a FIFO, a device or a socket
+        }
+    }
+
+    static func fileError(_ url: URL, _ number: Int32) -> CocoaError {
+        let code = POSIXErrorCode(rawValue: number) ?? .EIO
+        return CocoaError(
+            .fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path, NSUnderlyingErrorKey: POSIXError(code)])
+    }
+
+    /// `<the file's name>.<job id>.<shape>.part`, beside the file.
+    static func partURL(for fileURL: URL, jobId: String, shape: String) -> URL {
+        let name = "\(fileURL.lastPathComponent).\(jobId).\(shape).part"
+        return fileURL.deletingLastPathComponent().appendingPathComponent(name)
+    }
+
+    /// `<filter>-<columns>-<escaping>`, the same in every official SDK: `all` or the statuses in the given order joined
+    /// with `+`; `original` or `email_only`; `escaped` (the server default) or `raw`.
+    static func shapeKey(filter: ResultsFilter?, columns: ResultColumns?, escapeFormulas: Bool?) -> String {
+        let rows = filter?.statuses.map { $0.map(\.rawValue).joined(separator: "+") } ?? "all"
+        let cells = escapeFormulas == false ? "raw" : "escaped"
+        return "\(rows)-\((columns ?? .original).rawValue)-\(cells)"
+    }
+
+    /// `bytes <start>-<last>/<total>` as (start, total); nil for anything else.
+    static func parseContentRange(_ value: String?) -> (start: Int64, total: Int64)? {
+        guard let value, value.hasPrefix("bytes ") else { return nil }
+        let halves = value.dropFirst(6).split(separator: "/", omittingEmptySubsequences: false)
+        guard halves.count == 2 else { return nil }
+        let bounds = halves[0].split(separator: "-", omittingEmptySubsequences: false)
+        func number(_ text: Substring) -> Int64? {
+            text.isEmpty || !text.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }) ? nil : Int64(text)
+        }
+        guard bounds.count == 2, let start = number(bounds[0]), let last = number(bounds[1]),
+            let total = number(halves[1]), start <= last, last < total
+        else { return nil }
+        return (start, total)
+    }
+
+    /// The 206 does not continue the partial file, or the partial file then differs from the announced total.
+    static func partMismatch(_ requestId: String?) -> EmailValidationError {
+        EmailValidationError(
+            kind: .general, status: 206, code: .unexpectedResponse, message: Messages.partMismatch,
+            requestId: requestId)
     }
 
     static func fileSize(_ url: URL) -> Int64 {
@@ -646,11 +871,14 @@ public struct BulkJobs: Sendable {
         return (attributes?[.size] as? NSNumber)?.int64Value ?? 0
     }
 
-    /// The shapes the server serves in parts.
+    /// The shapes the server serves in parts: `.all`, or `.valid`, `.invalid` or `.unknown` alone with
+    /// `escapeFormulas: false`; columns `.original`. `.catchAll` or `.disposable` alone share one stored file with
+    /// each other, so the server answers them with the whole file, built on the fly.
     static func isResumable(filter: ResultsFilter?, columns: ResultColumns?, escapeFormulas: Bool?) -> Bool {
         guard columns == nil || columns == .original else { return false }
         guard let statuses = filter?.statuses else { return true }  // nil or .all
-        return statuses.count == 1 && escapeFormulas == false
+        guard statuses.count == 1, let status = statuses.first, escapeFormulas == false else { return false }
+        return [Status.valid, .invalid, .unknown].contains(status)
     }
 
     /// Reads a stream to its end.
@@ -667,10 +895,10 @@ public struct BulkJobs: Sendable {
         }
     }
 
-    static func rangeRefused(_ status: Int, _ headers: [String: String]) -> EmailValidationError {
+    func rangeRefused(_ status: Int, _ headers: [String: String]) -> EmailValidationError {
         EmailValidationError(
             kind: .invalidRequest, status: status, code: .invalidRequest, message: Messages.rangeRefused,
-            requestId: headers["x-request-id"])
+            requestId: Core.requestId(headers["x-request-id"], core.configuration.apiKey))
     }
 
     /// `job_` followed by exactly 22 ASCII letters and digits, matched against the whole string.

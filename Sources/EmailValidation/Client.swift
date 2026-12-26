@@ -1,5 +1,9 @@
 import Foundation
 
+#if canImport(FoundationNetworking)
+    import FoundationNetworking
+#endif
+
 /// Client for the email-validation.org REST API (v1).
 ///
 /// ```swift
@@ -8,10 +12,11 @@ import Foundation
 /// print(result.status, result.reason, result.action)
 /// ```
 ///
-/// Retries: answers 429 (rate limited) and 503 (temporarily unavailable) are never charged, so they are retried with
-/// backoff (honouring `Retry-After`) up to `maxRetries` times, unless the requested wait is longer than
-/// `maxRetryWait`. Network failures and timeouts are retried only for reads (GET), because a check that reached the
-/// service may already have been charged.
+/// Retries: our answers 429 (rate limited) and 503 (temporarily unavailable) are never charged, so they are retried
+/// with backoff (honouring `Retry-After`) up to `maxRetries` times, unless the requested wait is longer than
+/// `maxRetryWait`. Network failures and timeouts are retried only for reads (GET) and for `bulk.create`, whose
+/// `Idempotency-Key` makes a second upload the first job: a check that reached the service may already have been
+/// charged.
 ///
 /// Cancellation: cancelling the calling task stops a request or a retry/poll wait at once and throws
 /// `EmailValidationError` with kind `.connection` and code `.aborted` (`isCancellation` is true). It is never retried.
@@ -21,7 +26,7 @@ public final class EmailValidationClient: Sendable, CustomStringConvertible, Cus
     CustomReflectable
 {
     /// Version of this SDK (also sent in the `User-Agent`).
-    public static let sdkVersion = "1.1.0"
+    public static let sdkVersion = "1.2.0"
     /// `User-Agent` sent with every request.
     public static let userAgent = "email-validation-swift/\(sdkVersion)"
 
@@ -37,15 +42,17 @@ public final class EmailValidationClient: Sendable, CustomStringConvertible, Cus
     /// - Parameters:
     ///   - apiKey: your API key (`ev_live_…`). Keep it on your server.
     ///   - baseURL: default `https://api.email-validation.org`.
-    ///   - timeout: per-attempt timeout in seconds (default 30). For JSON calls it bounds the whole attempt; for
+    ///   - timeout: per-attempt timeout in seconds (default 30). For JSON calls it bounds the whole attempt (a list
+    ///     upload gets `min(size, 4 MiB) ÷ 128 KiB/s` more); for
     ///     transfers (a file upload, a results download) it is an idle timeout: they fail only when no byte moved for
     ///     this long. A check may take up to 15 s on our side: keep this a few seconds above the `timeout` you pass to
     ///     `validate`. Every operation also takes `requestTimeout:` (since 1.1.0) to replace it for that one call.
-    ///   - maxRetries: retries after 429/503 answers and failed reads (default 2; negative counts as 0).
+    ///   - maxRetries: retries after 429/503 answers, failed reads and `bulk.create` (default 2; negative counts as 0).
     ///   - maxRetryWait: longest wait between retries the client accepts before giving up (default 10 s).
     ///   - transport: the HTTP layer (default `URLSessionTransport()`).
-    /// - Throws: `InvalidArgumentError` for an empty key or one containing whitespace, a base URL that is not
-    ///   `http(s)://…`, or a timeout that is not a finite number above 0.
+    /// - Throws: `InvalidArgumentError` for an empty key or one with anything but visible ASCII, a base URL that is not
+    ///   `https://…` (plain `http://` only to `localhost`, `127.0.0.1` or `[::1]`), or a timeout that is not a finite
+    ///   number above 0.
     public convenience init(
         apiKey: String,
         baseURL: String = Vocabulary.defaultBaseURL,
@@ -77,7 +84,7 @@ public final class EmailValidationClient: Sendable, CustomStringConvertible, Cus
     /// - Parameters:
     ///   - email: the address, sent as is.
     ///   - ipAddress: the IP address the person used when they gave you the address.
-    ///   - timeout: seconds the service may spend on the check (5–15, default 15). Different from the client
+    ///   - timeout: seconds the service may spend on the check (5–15, default 10). Different from the client
     ///     timeout, which should stay a few seconds above it.
     ///   - fresh: `true` checks the address again even when it was checked in the last 12 months (default `false`:
     ///     such a check's definite result may be returned; `processedAt` is when the answer was produced).
@@ -178,13 +185,16 @@ extension EmailValidationClient {
             maxRetries: Int = 2,
             maxRetryWait: TimeInterval = 10
         ) throws {
-            guard !apiKey.isEmpty, !apiKey.unicodeScalars.contains(where: Self.isWhitespace) else {
-                throw InvalidArgumentError("`apiKey` is required and must not contain whitespace.")
+            // visible ASCII, as every key is
+            guard !apiKey.isEmpty, apiKey.utf8.allSatisfy({ (0x21...0x7E).contains($0) }) else {
+                throw InvalidArgumentError("`apiKey` is required (visible ASCII characters, without whitespace).")
             }
             var base = baseURL
             while base.hasSuffix("/") { base.removeLast() }
-            guard base.hasPrefix("http://") || base.hasPrefix("https://"), URL(string: base) != nil else {
-                throw InvalidArgumentError("`baseURL` must be an http(s) URL.")
+            // plain http only to this machine: anywhere else the key would cross the network in clear; and the URL
+            // must name a host (`https:///v1` would otherwise give every call the host `v1`)
+            guard Self.allowedBaseURL(base), Self.namesHost(baseURL), URL(string: base) != nil else {
+                throw InvalidArgumentError("`baseURL` must be an https URL (plain http only to localhost).")
             }
             guard timeout.isFinite, timeout > 0 else {
                 throw InvalidArgumentError("`timeout` must be a finite number of seconds above 0.")
@@ -196,8 +206,66 @@ extension EmailValidationClient {
             self.maxRetryWait = maxRetryWait > 0 ? maxRetryWait : 0
         }
 
-        private static func isWhitespace(_ scalar: Unicode.Scalar) -> Bool {
-            scalar.properties.isWhitespace || scalar == "\u{FEFF}"
+        /// Whether a base URL names a host: the authority (after `://`, up to the first `/`, `\`, `?` or
+        /// `#`) without its user info and port, or the inside of its `[...]`, percent-decoded, must hold a byte other
+        /// than `.` and `:`, and no space or control character.
+        static func namesHost(_ url: String) -> Bool {
+            let bytes = Array(url.utf8)
+            guard let scheme = bytes.indices.first(where: { bytes[$0...].starts(with: "://".utf8) }) else {
+                return false
+            }
+            let rest = bytes[(scheme + 3)...]
+            let authority = rest.prefix { !"/\\?#".utf8.contains($0) }
+            var host = authority.lastIndex(of: UInt8(ascii: "@")).map { authority[($0 + 1)...] } ?? authority
+            if host.first == UInt8(ascii: "[") {
+                guard let end = host.firstIndex(of: UInt8(ascii: "]")) else { return false }
+                host = host[(host.startIndex + 1)..<end]
+            } else if let colon = host.firstIndex(of: UInt8(ascii: ":")) {
+                host = host[..<colon]
+            }
+            var named = false
+            var index = host.startIndex
+            while index < host.endIndex {
+                var byte = host[index]
+                if byte == UInt8(ascii: "%") {
+                    guard index + 2 < host.endIndex,
+                        let high = hexValue(host[index + 1]), let low = hexValue(host[index + 2])
+                    else { return false }
+                    byte = high << 4 | low
+                    index += 2
+                }
+                if byte <= 0x20 || byte == 0x7F { return false }
+                named = named || (byte != UInt8(ascii: ".") && byte != UInt8(ascii: ":"))
+                index += 1
+            }
+            return named
+        }
+
+        private static func hexValue(_ byte: UInt8) -> UInt8? {
+            switch byte {
+            case UInt8(ascii: "0")...UInt8(ascii: "9"): return byte - UInt8(ascii: "0")
+            case UInt8(ascii: "a")...UInt8(ascii: "f"): return byte - UInt8(ascii: "a") + 10
+            case UInt8(ascii: "A")...UInt8(ascii: "F"): return byte - UInt8(ascii: "A") + 10
+            default: return nil
+            }
+        }
+
+        /// https, or plain http to a loopback host only: `localhost`, `127.0.0.1` or `[::1]`, an optional
+        /// `:port`, then `/` or the end.
+        static func allowedBaseURL(_ url: String) -> Bool {
+            if url.hasPrefix("https://") { return true }
+            guard url.hasPrefix("http://") else { return false }
+            let rest = url.dropFirst("http://".count)
+            for host in ["localhost", "127.0.0.1", "[::1]"] where rest.hasPrefix(host) {
+                var tail = rest.dropFirst(host.count)
+                if tail.first == ":" {
+                    let digits = tail.dropFirst().prefix { $0.isASCII && $0.isNumber }
+                    if digits.isEmpty { return false }
+                    tail = tail.dropFirst(1 + digits.count)
+                }
+                return tail.isEmpty || tail.first == "/"
+            }
+            return false
         }
 
         var summary: String {
@@ -248,6 +316,8 @@ struct ValidateBody: Encodable {
 }
 
 struct Call: Sendable {
+    static let idempotencyKey = "idempotency-key"
+
     var method: String
     var path: String
     var query: [(String, String)] = []
@@ -259,6 +329,8 @@ struct Call: Sendable {
     var timeout: TimeInterval?
     /// A file upload or a results download: `timeout` is an idle timeout, with no bound on the whole attempt.
     var transfer: Bool
+    /// `bulk.create` only: the service makes one job per key, so the call may be sent again.
+    var isKeyed: Bool { headers[Self.idempotencyKey] != nil }
 
     init(
         method: String, path: String, query: [(String, String)] = [], json: Data? = nil, body: Data? = nil,
@@ -288,17 +360,79 @@ protocol AttemptResponse: Sendable {
     var headers: [String: String] { get }
     /// Reads (and for a stream, closes) the body of an error answer.
     func errorBody() async -> Data
+    /// The answer without the headers that quote the key: a request id goes into errors.
+    func withoutKey(_ key: String) -> Self
+    /// Closes a stream unread.
+    func discard()
+}
+
+/// Whether `text` holds 12 characters of the key in a row, or a shorter key as a whole. A proxy in front of the API can
+/// repeat the request, and with it the key.
+func quotesKey(_ text: String, _ key: String) -> Bool {
+    let textBytes = Array(text.utf8)
+    let keyBytes = Array(key.utf8)
+    let run = min(12, keyBytes.count)
+    guard run > 0, textBytes.count >= run else { return false }
+    let runs = Set((0...(keyBytes.count - run)).map { keyBytes[$0..<($0 + run)] })
+    return (0...(textBytes.count - run)).contains { runs.contains(textBytes[$0..<($0 + run)]) }
+}
+
+/// An error as another one's `underlyingError`: nil when a text or a field of it quotes the key, since a transport of the
+/// caller's own can hold the request it could not send.
+func withoutKey(_ error: any Error, _ key: String) -> (any Error)? {
+    var text = "\(error) \(error.localizedDescription) "
+    dump(error, to: &text)
+    if quotesKey(text, key) { return nil }
+    if let inner = (error as? TransportError)?.underlyingError, withoutKey(inner, key) == nil { return nil }
+    return error
+}
+
+/// Stands for an error whose type is not one of ours or the system's: its name, and nothing it holds.
+struct ErrorOfAnotherType: Error, CustomStringConvertible {
+    let type: String
+    var description: String { "\(type) (not shown: it can hold the API key)" }
+}
+
+/// What a transport threw, as another error's `underlyingError`. A transport of the caller's own can throw anything, and
+/// `dump` does not show all that a type holds: of a type we do not know only the name is kept.
+func transportError(_ error: any Error, _ key: String) -> (any Error)? {
+    switch error {
+    case let own as TransportError:
+        guard let inner = own.underlyingError else { return own }
+        return TransportError(own.kind, underlyingError: transportError(inner, key))
+    case let url as URLError:
+        // its code alone: what else it holds is the transport's to fill
+        return URLError(url.code)
+    case is CancellationError:
+        return error
+    case let own as EmailValidationError:
+        return withoutKey(own, key)
+    default:
+        let type = String(reflecting: type(of: error))
+        return quotesKey(type, key) ? nil : ErrorOfAnotherType(type: type)
+    }
 }
 
 extension HTTPResponse: AttemptResponse {
     func errorBody() async -> Data { body }
+
+    func withoutKey(_ key: String) -> HTTPResponse {
+        HTTPResponse(status: status, headers: headers.filter { !quotesKey($0.value, key) }, body: body)
+    }
+    func discard() {}
 }
 
 extension HTTPStreamingResponse: AttemptResponse {
+    func withoutKey(_ key: String) -> HTTPStreamingResponse {
+        HTTPStreamingResponse(
+            status: status, headers: headers.filter { !quotesKey($0.value, key) }, body: body, cancel: cancel)
+    }
+
     func errorBody() async -> Data {
         defer { cancel() }
         return (try? await collect()) ?? Data()
     }
+    func discard() { cancel() }
 }
 
 final class Core: Sendable {
@@ -331,24 +465,34 @@ final class Core: Sendable {
     func json<T: Decodable>(_ call: Call) async throws -> T {
         let transport = self.transport
         let response = try await send(call) { try await transport.send($0) }
-        return try Self.decode(T.self, from: response)
+        return try Self.decode(T.self, from: response, key: configuration.apiKey)
     }
 
-    static func decode<T: Decodable>(_ type: T.Type, from response: HTTPResponse) throws -> T {
-        let requestId = response.header("x-request-id")
+    /// A request id of our shape (`req_` and 1 to 60 letters or digits) that holds no run of the key, else nil.
+    static func requestId(_ value: String?, _ key: String) -> String? {
+        guard let value, value.hasPrefix("req_"), (5...64).contains(value.utf8.count),
+            value.utf8.dropFirst(4).allSatisfy({
+                (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+            }), !quotesKey(value, key)
+        else { return nil }
+        return value
+    }
+
+    static func decode<T: Decodable>(_ type: T.Type, from response: HTTPResponse, key: String) throws -> T {
+        let requestId = requestId(response.header("x-request-id"), key)
         do {
             _ = try JSONSerialization.jsonObject(with: response.body, options: [.fragmentsAllowed])
         } catch {
             throw EmailValidationError(
                 kind: .general, status: response.status, code: .unexpectedResponse, message: Messages.notJSON,
-                requestId: requestId, underlyingError: error)
+                requestId: requestId, underlyingError: withoutKey(error, key))
         }
         do {
             return try JSONDecoder().decode(T.self, from: response.body)
         } catch {
             throw EmailValidationError(
                 kind: .general, status: response.status, code: .unexpectedResponse, message: Messages.unreadableJSON,
-                requestId: requestId, underlyingError: error)
+                requestId: requestId, underlyingError: withoutKey(error, key))
         }
     }
 
@@ -371,9 +515,12 @@ final class Core: Sendable {
         if let contentType = call.contentType { headers["content-type"] = contentType }
         for (name, value) in call.headers { headers[name.lowercased()] = value }
         let timeout = call.timeout ?? configuration.timeout
+        // A JSON call with a body (a list upload) gets the drain allowance on top: the body may still sit in the send
+        // buffer while the server already has most of it.
+        let drain = call.body.map { URLSessionTransport.drainAllowance(size: $0.count) } ?? 0
         return HTTPRequest(
             method: call.method, url: url, headers: headers, body: call.body, timeout: timeout,
-            deadline: call.transfer ? nil : timeout)
+            deadline: call.transfer ? nil : timeout + drain)
     }
 
     private static let unreserved = CharacterSet(
@@ -420,28 +567,43 @@ final class Core: Sendable {
             if Task.isCancelled { throw Self.aborted(CancellationError()) }
             let response: R
             do {
-                response = try await withDeadline(bound) { try await attempt(request) }
+                let answer = try await withDeadline(bound) { try await attempt(request) }
+                response = answer.withoutKey(configuration.apiKey)
             } catch {
-                if Task.isCancelled || error is CancellationError { throw Self.aborted(error) }
+                let cause = transportError(error, configuration.apiKey)
+                if Task.isCancelled || error is CancellationError { throw Self.aborted(cause) }
                 let timedOut = (error as? TransportError)?.kind == .timeout
-                if call.method == "GET" && attemptNumber < configuration.maxRetries {
+                if (call.method == "GET" || call.isKeyed) && attemptNumber < configuration.maxRetries {
                     try await pause(backoff(attemptNumber))
                     attemptNumber += 1
                     continue
                 }
                 throw EmailValidationError(
                     kind: .connection, status: 0, code: timedOut ? .timeout : .connectionError,
-                    message: timedOut ? Messages.timeout : Messages.connection, underlyingError: error)
+                    message: timedOut ? Messages.timeout : Messages.connection, underlyingError: cause)
             }
 
-            if (200..<300).contains(response.status) { return response }
+            if (200..<300).contains(response.status) {
+                if call.accept == Self.csv && Self.mediaType(response.headers) != Self.csv {
+                    response.discard()
+                    throw Self.notCSV(response.status, response.headers, key: configuration.apiKey)
+                }
+                return response
+            }
 
             // An error body is small: bounded so a stream that never ends cannot hang the call.
             let body = (try? await withDeadline(request.timeout) { await response.errorBody() }) ?? Data()
             let error = Self.apiError(
-                status: response.status, headers: response.headers, body: body, now: environment.now())
-            let retryable = (response.status == 429 || response.status == 503) && error.code != .keyDailyCap
-            if retryable && attemptNumber < configuration.maxRetries {
+                status: response.status, headers: response.headers, body: body, now: environment.now(),
+                key: configuration.apiKey)
+            // a 409 with Retry-After: the first upload with this Idempotency-Key is still being stored
+            let arriving = call.isKeyed && response.status == 409 && error.retryAfter != nil
+            // a 429 or 503 of a proxy or gateway does not say whether the API got the request: like no answer
+            let ours = error.code != .unexpectedResponse && error.requestId?.hasPrefix("req_") == true
+            let repeatable = ours || call.method == "GET" || call.isKeyed
+            let unavailable =
+                (response.status == 429 || response.status == 503) && error.code != .keyDailyCap && repeatable
+            if (arriving || unavailable) && attemptNumber < configuration.maxRetries {
                 let wait = error.retryAfter.map(Double.init) ?? backoff(attemptNumber)
                 if wait <= configuration.maxRetryWait {
                     try await pause(wait)
@@ -451,6 +613,26 @@ final class Core: Sendable {
             }
             throw error
         }
+    }
+
+    /// The media type of a results file, and the `Accept` that asks for one.
+    static let csv = "text/csv"
+
+    /// The `Content-Type` in lower case without its parameters (empty when there is none).
+    static func mediaType(_ headers: [String: String]) -> String {
+        let value = headers["content-type"]?.prefix { $0 != ";" } ?? ""
+        return value.trimmingCharacters(in: .whitespaces).lowercased()
+    }
+
+    /// The error for a 2xx that is not CSV: a proxy's web page must never be taken for the results file.
+    static func notCSV(_ status: Int, _ headers: [String: String], key: String) -> EmailValidationError {
+        let type = mediaType(headers)
+        let named = ["text/html", "text/plain", "application/json"].contains(type)
+        // any other header text is a stranger's and is not quoted
+        let said = named ? type : type.isEmpty ? "no content type" : "another type"
+        return EmailValidationError(
+            kind: .general, status: status, code: .unexpectedResponse, message: Messages.notCSV(status, said),
+            requestId: requestId(headers["x-request-id"], key))
     }
 
     /// Waits, turning a cancellation into the SDK's `aborted` error.
@@ -469,14 +651,16 @@ final class Core: Sendable {
         return base / 2 + environment.random() * base / 2
     }
 
-    static func aborted(_ cause: any Error) -> EmailValidationError {
+    static func aborted(_ cause: (any Error)?) -> EmailValidationError {
         EmailValidationError(
             kind: .connection, status: 0, code: .aborted, message: Messages.aborted, underlyingError: cause)
     }
 
-    /// Builds the error for a non-2xx answer.
-    static func apiError(status: Int, headers: [String: String], body: Data, now: Date) -> EmailValidationError {
-        let headerRequestId = headers["x-request-id"]
+    /// Builds the error for a non-2xx answer. A message or request id that quotes the key is left out.
+    static func apiError(status: Int, headers: [String: String], body: Data, now: Date, key: String)
+        -> EmailValidationError
+    {
+        let headerRequestId = requestId(headers["x-request-id"], key)
         let retryAfter = parseRetryAfter(headers["retry-after"], now: now)
         let kind = EmailValidationError.Kind.forStatus(status)
         if let envelope = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
@@ -484,10 +668,14 @@ final class Core: Sendable {
             let code = error["code"] as? String,
             ErrorCode.apiCodes.contains(ErrorCode(rawValue: code))
         {
+            func own(_ name: String) -> String? {
+                guard let text = error[name] as? String, !quotesKey(text, key) else { return nil }
+                return text
+            }
             return EmailValidationError(
                 kind: kind, status: status, code: ErrorCode(rawValue: code),
-                message: error["message"] as? String ?? code,
-                requestId: error["request_id"] as? String ?? headerRequestId, retryAfter: retryAfter)
+                message: own("message") ?? code,
+                requestId: requestId(own("request_id"), key) ?? headerRequestId, retryAfter: retryAfter)
         }
         return EmailValidationError(
             kind: kind, status: status, code: .unexpectedResponse, message: Messages.unexpectedStatus(status),

@@ -111,23 +111,17 @@ public func verifyWebhook(
     }
 
     let key = try webhookKey(secret)
-    let signed = Data("\(msgId).\(timestamp).".utf8) + payload
-    // Entries are separated by spaces; a stack that joins repeated header lines with ", " leaves a trailing comma.
-    for spaced in signatures.split(separator: " ") {
-        let entry = spaced.hasSuffix(",") ? spaced.dropLast() : spaced[...]
-        guard let comma = entry.firstIndex(of: ",") else { continue }
-        guard entry[..<comma] == "v1", let given = Data(base64Encoded: String(entry[entry.index(after: comma)...]))
-        else { continue }
-        // Constant-time comparison.
-        if HMAC<SHA256>.isValidAuthenticationCode(given, authenticating: signed, using: key) {
-            // Any JSON object is an event (forward compatible); anything else is refused.
-            guard (try? JSONSerialization.jsonObject(with: payload)) is [String: Any],
-                let event = try? JSONDecoder().decode(WebhookEvent.self, from: payload)
-            else { throw WebhookVerificationError(.invalidBody) }
-            return event
-        }
+    // The body is hashed once, whatever the header holds.
+    let expected = Data(
+        HMAC<SHA256>.authenticationCode(for: Data("\(msgId).\(timestamp).".utf8) + payload, using: key))
+    guard webhookSignatureMatches(signatures, expected: expected, using: key) else {
+        throw WebhookVerificationError(.noMatchingSignature)
     }
-    throw WebhookVerificationError(.noMatchingSignature)
+    // Any JSON object is an event (forward compatible); anything else is refused.
+    guard (try? JSONSerialization.jsonObject(with: payload)) is [String: Any],
+        let event = try? JSONDecoder().decode(WebhookEvent.self, from: payload)
+    else { throw WebhookVerificationError(.invalidBody) }
+    return event
 }
 
 /// Builds the `webhook-signature` value (`v1,<base64>`) for a payload. Useful to test your endpoint locally.
@@ -145,6 +139,21 @@ public func signWebhook(msgId: String, timestamp: Int64, payload: String, secret
 }
 
 // MARK: - Internals
+
+/// Whether one of the header's `v1` signatures is `expected` (the HMAC of the signed content). Each is compared through a
+/// second HMAC of its 32 bytes, so the comparison is the library's own (constant time).
+func webhookSignatureMatches(_ signatures: String, expected: Data, using key: SymmetricKey) -> Bool {
+    let proof = HMAC<SHA256>.authenticationCode(for: expected, using: key)
+    // Entries are separated by spaces; a stack that joins repeated header lines with ", " leaves a trailing comma.
+    for spaced in signatures.split(separator: " ") {
+        let entry = spaced.hasSuffix(",") ? spaced.dropLast() : spaced[...]
+        guard let comma = entry.firstIndex(of: ","), entry[..<comma] == "v1",
+            let given = Data(base64Encoded: String(entry[entry.index(after: comma)...])), given.count == expected.count
+        else { continue }
+        if HMAC<SHA256>.isValidAuthenticationCode(proof, authenticating: given, using: key) { return true }
+    }
+    return false
+}
 
 /// Looks a header up by name in any case; several values (or several spellings of the name) are joined with a space.
 func webhookHeader(_ headers: [String: [String]], _ name: String) -> String? {

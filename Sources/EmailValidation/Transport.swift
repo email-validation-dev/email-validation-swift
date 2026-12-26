@@ -13,7 +13,8 @@ public struct HTTPRequest: Sendable, CustomStringConvertible, CustomDebugStringC
     /// longer, or when no byte was sent or received for this long (`URLRequest.timeoutInterval`).
     public let timeout: TimeInterval
     /// Hard bound in seconds on the whole attempt (connect, send, the full answer), or nil. The client sets it to
-    /// `timeout` for JSON calls and leaves it nil for transfers (a file upload, a results download), which may take
+    /// `timeout` for JSON calls (plus `min(size, 4 MiB) ÷ 128 KiB/s` for a request body, such as a list upload, to
+    /// leave the send buffer) and leaves it nil for transfers (a file upload, a results download), which may take
     /// longer than `timeout` as long as bytes keep moving.
     public let deadline: TimeInterval?
 
