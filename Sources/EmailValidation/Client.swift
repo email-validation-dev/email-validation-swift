@@ -26,7 +26,7 @@ public final class EmailValidationClient: Sendable, CustomStringConvertible, Cus
     CustomReflectable
 {
     /// Version of this SDK (also sent in the `User-Agent`).
-    public static let sdkVersion = "1.2.0"
+    public static let sdkVersion = "1.2.1"
     /// `User-Agent` sent with every request.
     public static let userAgent = "email-validation-swift/\(sdkVersion)"
 

@@ -569,6 +569,10 @@ public struct BulkJobs: Sendable {
     /// partial file with one name is continued; any other file there is replaced, never appended to. A new partial
     /// file is readable only by this user (mode `0600`; so is a new file at `fileURL` made from it), and a continued
     /// one is made so.
+    ///
+    /// On Windows no partial file is continued: each call writes a new file of its own (`<UUID>.<the name above>`),
+    /// which is deleted if the call fails, and `resume` changes nothing. A new file at `fileURL`, and one that
+    /// replaces another, gets the folder's permissions. A symbolic link at `fileURL` throws a file error.
     @discardableResult
     public func download(
         _ jobId: String,
@@ -601,11 +605,11 @@ public struct BulkJobs: Sendable {
             }
             try partFile.seal(destination)
             _ = try partFile.checked()
-            try Self.move(part, onto: destination)
+            try Self.move(partFile.url, onto: destination)
         } catch {
-            // A partial file of a shape that cannot resume is of no use to the next call (its name only, never a
-            // directory and never what a link points to).
-            if !resumable { unlink(part.path) }
+            // A partial file that cannot be continued is of no use to the next call: one of a shape that cannot
+            // resume, and every one on Windows.
+            if !resumable || !PartFile.continues { partFile.remove() }
             throw error
         }
         return Self.fileSize(destination)
@@ -626,7 +630,7 @@ public struct BulkJobs: Sendable {
                 requestTimeout: requestTimeout, headers: headers, acceptWhole: true)
         } catch let error as EmailValidationError where error.status == 416 {
             if headers.value?["content-range"] == "bytes */\(size)" { return }  // already complete
-            unlink(part.url.path)  // longer than the result file: no prefix of it
+            part.remove()  // longer than the result file: no prefix of it
             throw error
         }
         guard download.status == 206 else {
@@ -792,37 +796,41 @@ public struct BulkJobs: Sendable {
         }
     }
 
-    /// Moves `part` onto `destination`, replacing a file there, with one `rename(2)` (atomic on one file system).
-    static func move(_ part: URL, onto destination: URL) throws {
-        guard rename(part.path, destination.path) == 0 else {
-            let code = POSIXErrorCode(rawValue: errno) ?? .EIO
-            throw CocoaError(
-                .fileWriteUnknown,
-                userInfo: [NSFilePathErrorKey: destination.path, NSUnderlyingErrorKey: POSIXError(code)])
+    #if !os(Windows)  // there: PartFileWindows.swift
+        /// Moves `part` onto `destination`, replacing a file there, with one `rename(2)` (atomic on one file
+        /// system).
+        static func move(_ part: URL, onto destination: URL) throws {
+            guard rename(part.path, destination.path) == 0 else {
+                let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+                throw CocoaError(
+                    .fileWriteUnknown,
+                    userInfo: [NSFilePathErrorKey: destination.path, NSUnderlyingErrorKey: POSIXError(code)])
+            }
         }
-    }
 
-    /// Settles the destination before any request: a symbolic link at `fileURL` is resolved fully (every link, like
-    /// `realpath`), so the partial file sits beside the real file and the move replaces the link's target, never the
-    /// link; a link that does not resolve, or a directory, FIFO or device at the destination, throws a file error.
-    static func destination(_ fileURL: URL) throws -> URL {
-        var url = fileURL
-        guard var attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else {
-            return url  // nothing there (or not readable: writing the partial file reports it)
+        /// Settles the destination before any request: a symbolic link at `fileURL` is resolved fully (every link, like
+        /// `realpath`), so the partial file sits beside the real file and the move replaces the link's target, never
+        /// the link; a link that does not resolve, or a directory, FIFO or device at the destination, throws a file
+        /// error.
+        static func destination(_ fileURL: URL) throws -> URL {
+            var url = fileURL
+            guard var attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else {
+                return url  // nothing there (or not readable: writing the partial file reports it)
+            }
+            if attributes[.type] as? FileAttributeType == .typeSymbolicLink {
+                guard let resolved = realpath(url.path, nil) else { throw fileError(url, errno) }
+                url = URL(fileURLWithPath: String(cString: resolved))
+                free(resolved)
+                guard let target = try? FileManager.default.attributesOfItem(atPath: url.path) else { return url }
+                attributes = target
+            }
+            switch attributes[.type] as? FileAttributeType {
+            case .typeRegular?: return url
+            case .typeDirectory?: throw fileError(url, EISDIR)
+            default: throw fileError(url, EINVAL)  // a FIFO, a device or a socket
+            }
         }
-        if attributes[.type] as? FileAttributeType == .typeSymbolicLink {
-            guard let resolved = realpath(url.path, nil) else { throw fileError(url, errno) }
-            url = URL(fileURLWithPath: String(cString: resolved))
-            free(resolved)
-            guard let target = try? FileManager.default.attributesOfItem(atPath: url.path) else { return url }
-            attributes = target
-        }
-        switch attributes[.type] as? FileAttributeType {
-        case .typeRegular?: return url
-        case .typeDirectory?: throw fileError(url, EISDIR)
-        default: throw fileError(url, EINVAL)  // a FIFO, a device or a socket
-        }
-    }
+    #endif
 
     static func fileError(_ url: URL, _ number: Int32) -> CocoaError {
         let code = POSIXErrorCode(rawValue: number) ?? .EIO

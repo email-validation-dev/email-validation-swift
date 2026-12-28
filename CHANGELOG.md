@@ -4,10 +4,24 @@ All notable changes to the Swift SDK. The format follows [Keep a Changelog](http
 and the SDK uses [Semantic Versioning](https://semver.org/): a new vocabulary value, option or operation is a minor
 release; a removed or renamed public symbol is a major one. The SDK targets API v1 (`/v1/…`).
 
-## [1.2.0] - 2026-12-26
+## [1.2.1] - 2026-12-28
+
+### Fixed
+
+- The build on Windows stopped at names that Windows does not have, such as `uid_t`. The SDK no longer uses them there.
+  It was built with Swift 6.4.4 on Windows Server 2025, and downloads to a file were tried there; the rest of the test
+  suite has not run on Windows (its tests use socket calls of macOS and Linux). Nothing changes on macOS, iOS, tvOS,
+  watchOS and Linux.
+- On Windows, `bulk.download` never continues a partial file: each call writes a new file of its own and deletes it if the
+  call fails, so a download cut short starts from byte 0. A symbolic link at the path is refused, and the finished file
+  gets the folder's permissions.
+
+## [1.2.0] - 2026-12-23
 
 ### Added
 
+- The reason `unspecified` (`Reason.unspecified`): an `invalid` address whose exact cause is not known. Its action is
+  `remove`, as for every other `invalid`.
 - `bulk.create` (every form) sends an `Idempotency-Key`, the same on every attempt of one call, so a list sent again
   after a lost answer makes one job and is charged once. It is now retried after a network failure or a timeout, and
   after a `409` with `Retry-After` (the first upload is still being stored). `idempotencyKey:` sets your own key, for a

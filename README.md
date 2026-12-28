@@ -5,7 +5,9 @@ read credits, usage and service status, run bulk jobs and verify webhook signatu
 Swift 6 strict concurrency, typed results and typed errors. One dependency,
 [swift-crypto](https://github.com/apple/swift-crypto), for HMAC-SHA256 (it uses CryptoKit on Apple platforms). Needs
 the Swift 6.0 tools or later (Swift 6 language mode) and macOS 12, iOS 15, tvOS 15 or watchOS 8; tested with Swift
-6.4 on macOS and on Linux (Ubuntu 26.04, with FoundationNetworking); not tested on Windows.
+6.4 on macOS and on Linux (Ubuntu 26.04, with FoundationNetworking). On Windows: built with Swift 6.4.4 on Windows
+Server 2025, and downloads to a file tried there; the rest of the test suite has not run on Windows (its tests use
+socket calls of macOS and Linux).
 
 Documentation: https://email-validation.org/docs/sdks/swift/
 
@@ -179,7 +181,7 @@ print(status.status, status.components.api, status.updatedAt)
 
 ## Bulk jobs
 
-Bulk jobs need a key with the `bulk` scope. Each block below creates exactly one job and follows that job's id: copy
+Bulk jobs need a key with the `bulk` scope. Each example below creates exactly one job and follows that job's id: copy
 one of them, not several (every `create` is a new job, and a job that starts uses credits).
 
 ```swift
@@ -213,7 +215,7 @@ print(csv.count, some.count, part.count, size)
 ```
 
 Or from a CSV or plain-text file (up to 100 MB): a file URL, `Data`, `String` or an `InputStream`. Here it is created
-with `start: false` and started by hand; then fetch the results as above:
+with `start: false`, to start by hand; then fetch the results as above:
 
 ```swift
 var job = try await client.bulk.create(
@@ -235,14 +237,18 @@ guard job.status == .ready else {
     fatalError("not ready: \(job.status)")  // still analyzing at the deadline, or failed
 }
 
-print("\(job.uniqueEmails ?? 0) addresses to check")  // review the job here before you start it
-job = try await client.bulk.start(job.id)
-job = try await client.bulk.wait(job.id)
-print(job.status)
+print("\(job.id): \(job.uniqueEmails ?? 0) addresses to check")
 ```
 
-This is your own list: `start` spends credits, at most one for each address counted, and nothing is charged before it.
-Stop before that line if you only want the count.
+Stop here and look at the number: nothing has started, and nothing is charged yet. Starting a list of your own spends
+credits, at most one for each address counted. To start it, use the id printed above:
+
+```swift
+let jobID = "job_3Fv8QpL2xM7nC1rT9kW4yB"  // the id printed above
+_ = try await client.bulk.start(jobID)
+let job = try await client.bulk.wait(jobID)
+print(job.status)
+```
 
 From a stream:
 
@@ -309,6 +315,12 @@ This is your own list: the job starts by itself and spends credits, at most one 
   (hard link) is continued, and a symbolic link or other non-file at its name throws a `CocoaError` before any
   request. Leftover `*.part`
   files of other jobs or options beside that path can be deleted.
+- On Windows, `download` never continues a partial file. Each call writes a new file of its own beside the path
+  given as `to:` (`<UUID>.<name>.<job id>.<shape>.part`) and deletes it if the call fails, so a download cut short
+  starts from byte 0 and `resume` changes nothing. A symbolic link at that path throws a `CocoaError` before any
+  request, and the finished file gets the folder's permissions, also when it replaces one. Close a file that is open in
+  another program first: Windows does not let it be replaced. The longer name counts for the length that Windows allows
+  for a path.
 - A `filter` with a status this SDK does not know, or an empty list, throws `InvalidArgumentError` before sending.
 - The CSV is returned unchanged; the SDK never decodes it. Check `job.status` before downloading.
 
@@ -437,8 +449,8 @@ do {
 action of every reason), `actions`, `smtpProviders`, `bulkJobStatuses`, `terminalBulkJobStatuses`,
 `bulkJobErrorCodes`, `errorCodes`, `clientErrorCodes`, `webhookEvents`, `defaultBaseURL`, `euBaseURL`, `sandboxDomain`,
 `defaultWebhookTolerance`, `isStatus(_:)`, `isReason(_:)` and `sandboxAddress(_:)`. Each vocabulary type also has
-`known` (and `Reason.status` / `Reason.action`). `EmailValidationClient.sdkVersion` is `1.2.0`; the client sends
-`User-Agent: email-validation-swift/1.2.0`.
+`known` (and `Reason.status` / `Reason.action`). `EmailValidationClient.sdkVersion` is `1.2.1`; the client sends
+`User-Agent: email-validation-swift/1.2.1`.
 
 ## Bring your own HTTP client
 

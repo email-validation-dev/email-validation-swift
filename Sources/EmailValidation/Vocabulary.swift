@@ -70,6 +70,7 @@ public struct Reason: OpenStringValue {
     public static let noDNS: Reason = "no_dns"
     public static let mailboxFull: Reason = "mailbox_full"
     public static let unroutable: Reason = "unroutable"
+    public static let unspecified: Reason = "unspecified"
     // catch_all
     public static let catchAll: Reason = "catch_all"
     public static let roleCatchAll: Reason = "role_catch_all"
@@ -266,7 +267,8 @@ public enum Vocabulary {
             .accepted, .alias, .normalized, .lowEngagement, .highEngagement, .trustedCatchAll, .aiAgent, .roleAccount,
             .abuseLinked, .suppressed, .trapPattern, .spamtrap, .complainer,
         ],
-        .invalid: [.noMailbox, .noInboundMail, .invalidSyntax, .likelyTypo, .noDNS, .mailboxFull, .unroutable],
+        .invalid: [.noMailbox, .noInboundMail, .invalidSyntax, .likelyTypo, .noDNS, .mailboxFull, .unroutable,
+                   .unspecified],
         .catchAll: [.catchAll, .roleCatchAll, .forwardingDomain],
         .unknown: [.serverUnavailable, .temporaryError, .greylisted, .antiSpamBlock, .timeout, .internalError],
         .disposable: [.disposable],
