@@ -449,8 +449,8 @@ do {
 action of every reason), `actions`, `smtpProviders`, `bulkJobStatuses`, `terminalBulkJobStatuses`,
 `bulkJobErrorCodes`, `errorCodes`, `clientErrorCodes`, `webhookEvents`, `defaultBaseURL`, `euBaseURL`, `sandboxDomain`,
 `defaultWebhookTolerance`, `isStatus(_:)`, `isReason(_:)` and `sandboxAddress(_:)`. Each vocabulary type also has
-`known` (and `Reason.status` / `Reason.action`). `EmailValidationClient.sdkVersion` is `1.2.1`; the client sends
-`User-Agent: email-validation-swift/1.2.1`.
+`known` (and `Reason.status` / `Reason.action`). `EmailValidationClient.sdkVersion` is `1.2.2`; the client sends
+`User-Agent: email-validation-swift/1.2.2`.
 
 ## Bring your own HTTP client
 
@@ -458,7 +458,8 @@ The client talks to a small protocol, `HTTPTransport`: `send(_ request: HTTPRequ
 and optionally `stream(_:)` for downloads (without it, `results`, `resultsStream` and `download` are served from
 `send`, so `timeout` then bounds the whole download). The default, `URLSessionTransport`, owns its `URLSession`,
 refuses redirects, stores no cookies and caches nothing; pass `URLSessionTransport(configuration:)` to set a proxy or
-other connection options.
+other connection options. On Linux and Windows, make such a transport once and keep it: its sessions and their
+connections stay until the program ends, because Foundation on Linux can abort the program when a session is released.
 
 A custom transport must not follow redirects, should use `request.timeout` as an idle timeout and `request.deadline`
 (set for JSON calls, nil for transfers) as a bound on the whole call (throw `TransportError(.timeout)`), throw

@@ -20,41 +20,63 @@ import Foundation
 /// only while a read waits for data (never while the caller is busy with a chunk). On Linux, FoundationNetworking
 /// cannot pause a transfer (it hands every block to the delegate queue as an operation of its own), so there the body
 /// is read as fast as it arrives and waits in memory until it is consumed; the idle timer works the same.
+///
+/// With FoundationNetworking (Linux, Windows) a session is never released: on Linux, releasing one that had an HTTPS
+/// connection can abort the process ("_MultiHandle deallocated with non-zero retain count"). A stream there runs on the
+/// transport's own session, and the sessions of a default transport serve the next one. Those of a transport with a
+/// `configuration` of its own stay in memory, so make one and keep it.
 public final class URLSessionTransport: HTTPTransport {
-    private let configuration: URLSessionConfiguration
     /// Bytes per second assumed for draining the send buffer; tests pass a faster rate.
     private let drainRate: Double
-    private let session: URLSession
-    private let router = TaskRouter()
     #if canImport(FoundationNetworking)
-        /// Non-GET requests go on connections of their own, closed after one request: libcurl re-sends a request by
-        /// itself when a reused connection dies, which could charge a check twice.
-        private let freshSession: URLSession
+        let sessions: KeptSessions
+    #else
+        private let configuration: URLSessionConfiguration
+        private let session: URLSession
+        private let router = TaskRouter()
     #endif
 
-    public convenience init(configuration: URLSessionConfiguration = .ephemeral) {
+    /// A transport with the default options.
+    public init() {
+        drainRate = Self.uploadRate
+        #if canImport(FoundationNetworking)
+            sessions = KeptSessions.take()
+        #else
+            configuration = Self.prepared(.ephemeral)
+            session = URLSession(configuration: configuration, delegate: router, delegateQueue: nil)
+        #endif
+    }
+
+    public convenience init(configuration: URLSessionConfiguration) {
         self.init(configuration: configuration, drainRate: Self.uploadRate)
     }
 
     init(configuration: URLSessionConfiguration, drainRate: Double) {
         self.drainRate = drainRate
+        #if canImport(FoundationNetworking)
+            sessions = KeptSessions(Self.prepared(configuration), reusable: false)
+        #else
+            self.configuration = Self.prepared(configuration)
+            session = URLSession(configuration: self.configuration, delegate: router, delegateQueue: nil)
+        #endif
+    }
+
+    /// A copy of `configuration` without cookies and cache.
+    fileprivate static func prepared(_ configuration: URLSessionConfiguration) -> URLSessionConfiguration {
         let config = (configuration.copy() as? URLSessionConfiguration) ?? .ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        self.configuration = config
-        session = URLSession(configuration: config, delegate: router, delegateQueue: nil)
-        #if canImport(FoundationNetworking)
-            freshSession = URLSession(configuration: config, delegate: router, delegateQueue: nil)
-        #endif
+        return config
     }
 
     deinit {
-        // Lets running tasks finish, then releases the session and its delegate.
-        session.finishTasksAndInvalidate()
         #if canImport(FoundationNetworking)
-            freshSession.finishTasksAndInvalidate()
+            sessions.keep()
+        #else
+            // Lets running tasks finish, then releases the session and its delegate.
+            session.finishTasksAndInvalidate()
         #endif
     }
 
@@ -106,24 +128,29 @@ public final class URLSessionTransport: HTTPTransport {
 
     /// Starts a request. With a buffer `limit` (a stream) it runs on a session of its own whose delegate queue waits
     /// while the buffer is full: that is what makes URLSession stop reading from the socket (a suspended task keeps
-    /// delivering data), and it must not hold up the other requests.
+    /// delivering data), and it must not hold up the other requests. FoundationNetworking cannot pause a transfer and
+    /// must not release a session, so there a stream shares the session and nothing waits.
     private func start(_ request: HTTPRequest, limit: Int?) -> Exchange {
         #if canImport(FoundationNetworking)
             var urlRequest = Self.urlRequest(for: request)
             if request.method != "GET" { urlRequest.setValue("close", forHTTPHeaderField: "Connection") }
-            let shared = request.method == "GET" ? self.session : freshSession
+            let session = request.method == "GET" ? sessions.session : sessions.fresh
+            let router = sessions.router
+            let limit: Int? = nil
         #else
             let urlRequest = Self.urlRequest(for: request)
-            let shared = self.session
+            let session =
+                limit == nil ? self.session : URLSession(configuration: configuration, delegate: router, delegateQueue: nil)
         #endif
-        let session = limit == nil ? shared : URLSession(configuration: configuration, delegate: router, delegateQueue: nil)
         let task = session.dataTask(with: urlRequest)
         let exchange = Exchange(
             task, limit: limit, idleTimeout: request.deadline == nil ? request.timeout : nil,
             drainAllowance: Self.drainAllowance(size: request.body?.count ?? 0, rate: drainRate))
         router.register(task, exchange)
         task.resume()
-        if limit != nil { session.finishTasksAndInvalidate() }
+        #if !canImport(FoundationNetworking)
+            if limit != nil { session.finishTasksAndInvalidate() }
+        #endif
         return exchange
     }
 
@@ -169,6 +196,45 @@ public final class URLSessionTransport: HTTPTransport {
         return TransportError(.connection, underlyingError: error)
     }
 }
+
+#if canImport(FoundationNetworking)
+    /// The two sessions of a transport where FoundationNetworking runs them (Linux, Windows). They are never released:
+    /// `keep()` holds them until the process ends, and `take()` hands out those of a default transport again.
+    final class KeptSessions: @unchecked Sendable {
+        let session: URLSession
+        /// Non-GET requests go on connections of their own, closed after one request: libcurl re-sends a request by
+        /// itself when a reused connection dies, which could charge a check twice.
+        let fresh: URLSession
+        fileprivate let router = TaskRouter()
+        private let reusable: Bool
+
+        private static let lock = NSLock()
+        nonisolated(unsafe) private static var idle: [KeptSessions] = []
+        nonisolated(unsafe) private static var retired: [KeptSessions] = []
+
+        init(_ configuration: URLSessionConfiguration, reusable: Bool) {
+            session = URLSession(configuration: configuration, delegate: router, delegateQueue: nil)
+            fresh = URLSession(configuration: configuration, delegate: router, delegateQueue: nil)
+            self.reusable = reusable
+        }
+
+        static func take() -> KeptSessions {
+            lock.lock()
+            defer { lock.unlock() }
+            if let kept = idle.popLast() { return kept }
+            let configuration = URLSessionTransport.prepared(.ephemeral)
+            // downloads share the session: at the usual 6, slow ones over HTTP/1.1 would hold up every other call
+            configuration.httpMaximumConnectionsPerHost = 64
+            return KeptSessions(configuration, reusable: true)
+        }
+
+        func keep() {
+            Self.lock.lock()
+            defer { Self.lock.unlock() }
+            if reusable { Self.idle.append(self) } else { Self.retired.append(self) }
+        }
+    }
+#endif
 
 /// The session delegate: hands each task's events to its `Exchange` and refuses every redirect (the 3xx answer is
 /// returned to the client, which reports it as an error).

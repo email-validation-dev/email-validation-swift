@@ -4,6 +4,16 @@ All notable changes to the Swift SDK. The format follows [Keep a Changelog](http
 and the SDK uses [Semantic Versioning](https://semver.org/): a new vocabulary value, option or operation is a minor
 release; a removed or renamed public symbol is a major one. The SDK targets API v1 (`/v1/…`).
 
+## [1.2.2] - 2026-12-29
+
+### Fixed
+
+- On Linux, a program could abort with "Object of class _MultiHandle deallocated with non-zero retain count 2" after
+  `bulk.download`, `bulk.results` or `bulk.resultsStream` over HTTPS, or after a client was released. The cause is in
+  Foundation for Linux: it can abort when a `URLSession` that had an HTTPS connection is released. The SDK no longer
+  releases a session there: a download uses the client's own session, and the sessions of a released client serve the
+  next one. The same code runs on Windows, where this was not tested. Nothing changes on Apple platforms.
+
 ## [1.2.1] - 2026-12-28
 
 ### Fixed
