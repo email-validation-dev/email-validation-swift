@@ -449,8 +449,8 @@ do {
 action of every reason), `actions`, `smtpProviders`, `bulkJobStatuses`, `terminalBulkJobStatuses`,
 `bulkJobErrorCodes`, `errorCodes`, `clientErrorCodes`, `webhookEvents`, `defaultBaseURL`, `euBaseURL`, `sandboxDomain`,
 `defaultWebhookTolerance`, `isStatus(_:)`, `isReason(_:)` and `sandboxAddress(_:)`. Each vocabulary type also has
-`known` (and `Reason.status` / `Reason.action`). `EmailValidationClient.sdkVersion` is `1.2.2`; the client sends
-`User-Agent: email-validation-swift/1.2.2`.
+`known` (and `Reason.status` / `Reason.action`). `EmailValidationClient.sdkVersion` is `1.2.3`; the client sends
+`User-Agent: email-validation-swift/1.2.3`.
 
 ## Bring your own HTTP client
 

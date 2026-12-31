@@ -26,7 +26,7 @@ public final class EmailValidationClient: Sendable, CustomStringConvertible, Cus
     CustomReflectable
 {
     /// Version of this SDK (also sent in the `User-Agent`).
-    public static let sdkVersion = "1.2.2"
+    public static let sdkVersion = "1.2.3"
     /// `User-Agent` sent with every request.
     public static let userAgent = "email-validation-swift/\(sdkVersion)"
 
@@ -360,16 +360,17 @@ protocol AttemptResponse: Sendable {
     var headers: [String: String] { get }
     /// Reads (and for a stream, closes) the body of an error answer.
     func errorBody() async -> Data
-    /// The answer without the headers that quote the key: a request id goes into errors.
+    /// The answer without the headers that quote the key or an address: a request id goes into errors.
     func withoutKey(_ key: String) -> Self
     /// Closes a stream unread.
     func discard()
 }
 
-/// Whether `text` holds 12 characters of the key in a row, or a shorter key as a whole. A proxy in front of the API can
-/// repeat the request, and with it the key.
-func quotesKey(_ text: String, _ key: String) -> Bool {
+/// Whether `text` holds 12 characters of the key in a row, a shorter key as a whole, or an address (an @, or the %40 a
+/// URL has for it). A proxy in front of the API can repeat the request, and an error's text ends in logs.
+func quotesRequest(_ text: String, _ key: String) -> Bool {
     let textBytes = Array(text.utf8)
+    if textBytes.contains(UInt8(ascii: "@")) || text.contains("%40") { return true }
     let keyBytes = Array(key.utf8)
     let run = min(12, keyBytes.count)
     guard run > 0, textBytes.count >= run else { return false }
@@ -377,12 +378,12 @@ func quotesKey(_ text: String, _ key: String) -> Bool {
     return (0...(textBytes.count - run)).contains { runs.contains(textBytes[$0..<($0 + run)]) }
 }
 
-/// An error as another one's `underlyingError`: nil when a text or a field of it quotes the key, since a transport of the
-/// caller's own can hold the request it could not send.
+/// An error as another one's `underlyingError`: nil when a text or a field of it quotes the key or an address, since a
+/// transport of the caller's own can hold the request it could not send.
 func withoutKey(_ error: any Error, _ key: String) -> (any Error)? {
     var text = "\(error) \(error.localizedDescription) "
     dump(error, to: &text)
-    if quotesKey(text, key) { return nil }
+    if quotesRequest(text, key) { return nil }
     if let inner = (error as? TransportError)?.underlyingError, withoutKey(inner, key) == nil { return nil }
     return error
 }
@@ -409,7 +410,7 @@ func transportError(_ error: any Error, _ key: String) -> (any Error)? {
         return withoutKey(own, key)
     default:
         let type = String(reflecting: type(of: error))
-        return quotesKey(type, key) ? nil : ErrorOfAnotherType(type: type)
+        return quotesRequest(type, key) ? nil : ErrorOfAnotherType(type: type)
     }
 }
 
@@ -417,7 +418,7 @@ extension HTTPResponse: AttemptResponse {
     func errorBody() async -> Data { body }
 
     func withoutKey(_ key: String) -> HTTPResponse {
-        HTTPResponse(status: status, headers: headers.filter { !quotesKey($0.value, key) }, body: body)
+        HTTPResponse(status: status, headers: headers.filter { !quotesRequest($0.value, key) }, body: body)
     }
     func discard() {}
 }
@@ -425,7 +426,7 @@ extension HTTPResponse: AttemptResponse {
 extension HTTPStreamingResponse: AttemptResponse {
     func withoutKey(_ key: String) -> HTTPStreamingResponse {
         HTTPStreamingResponse(
-            status: status, headers: headers.filter { !quotesKey($0.value, key) }, body: body, cancel: cancel)
+            status: status, headers: headers.filter { !quotesRequest($0.value, key) }, body: body, cancel: cancel)
     }
 
     func errorBody() async -> Data {
@@ -473,7 +474,7 @@ final class Core: Sendable {
         guard let value, value.hasPrefix("req_"), (5...64).contains(value.utf8.count),
             value.utf8.dropFirst(4).allSatisfy({
                 (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
-            }), !quotesKey(value, key)
+            }), !quotesRequest(value, key)
         else { return nil }
         return value
     }
@@ -656,7 +657,7 @@ final class Core: Sendable {
             kind: .connection, status: 0, code: .aborted, message: Messages.aborted, underlyingError: cause)
     }
 
-    /// Builds the error for a non-2xx answer. A message or request id that quotes the key is left out.
+    /// Builds the error for a non-2xx answer. A message or request id that quotes the key or an address is left out.
     static func apiError(status: Int, headers: [String: String], body: Data, now: Date, key: String)
         -> EmailValidationError
     {
@@ -669,7 +670,7 @@ final class Core: Sendable {
             ErrorCode.apiCodes.contains(ErrorCode(rawValue: code))
         {
             func own(_ name: String) -> String? {
-                guard let text = error[name] as? String, !quotesKey(text, key) else { return nil }
+                guard let text = error[name] as? String, !quotesRequest(text, key) else { return nil }
                 return text
             }
             return EmailValidationError(

@@ -4,6 +4,12 @@ All notable changes to the Swift SDK. The format follows [Keep a Changelog](http
 and the SDK uses [Semantic Versioning](https://semver.org/): a new vocabulary value, option or operation is a minor
 release; a removed or renamed public symbol is a major one. The SDK targets API v1 (`/v1/…`).
 
+## [1.2.3] - 2026-12-31
+
+### Security
+
+- Security fixes. Please update to 1.2.3.
+
 ## [1.2.2] - 2026-12-29
 
 ### Fixed
